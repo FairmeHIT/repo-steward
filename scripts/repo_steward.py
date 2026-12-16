@@ -1,6 +1,6 @@
 """Read-only repository placement and review tools. Python 3.10+, stdlib."""
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 import fnmatch
 import hashlib
 from html.parser import HTMLParser
@@ -14,7 +14,7 @@ import subprocess
 import sys
 from urllib.parse import unquote
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 POLICY = ".repo-steward.json"
 OUTPUT_DIRS = ("dist", "release", "build", "out", ".tmp", ".cache", "logs")
 DEVICES = re.compile(r"(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])", re.I)
@@ -33,7 +33,7 @@ LOCATIONS = {
     "test": ["tests", "test", "__tests__"], "tool": ["tools", "scripts"],
     "source": ["src", "lib", "app"], "doc": ["docs", "doc"],
     "asset": ["docs/assets", "docs/images"], "evidence": ["runs", "evidence"],
-    "entry": [""], "summary": [""],
+    "entry": [""], "summary": [""], "handoff": [""],
 }
 DESIGNS = {
     "small": [("main.py", "单入口，名称和语言按实际工具调整")],
@@ -80,8 +80,10 @@ def unique(pairs):
 def parse_policy(raw):
     p = json.loads(raw, object_pairs_hook=unique)
     if (not isinstance(p, dict) or type(p.get("version")) is not int or p["version"] != 1
-            or p.keys() - {"version", "protect", "deny_root", "deny_tracked", "locations", "only_in"}):
+            or p.keys() - {"version", "protect", "deny_root", "deny_tracked", "locations", "only_in", "max_depth"}):
         raise ValueError("规则版本或字段无效")
+    if type(p.get("max_depth", 5)) is not int or not 3 <= p.get("max_depth", 5) <= 5:
+        raise ValueError("max_depth 需要 3 至 5 的整数")
     for key in ("protect", "deny_root", "deny_tracked"):
         pats = p.get(key, [])
         if not isinstance(pats, list):
@@ -93,7 +95,7 @@ def parse_policy(raw):
                 raise ValueError("路径模式无效")
             relative(pat.removesuffix("/").replace("*", "x"))
     locations = p.get("locations", {})
-    if not isinstance(locations, dict) or locations.keys() - LOCATIONS.keys() or "summary" in locations:
+    if not isinstance(locations, dict) or locations.keys() - LOCATIONS.keys() or {"summary", "handoff"} & locations.keys():
         raise ValueError("locations 无效")
     for location in locations.values():
         relative(location)
@@ -416,6 +418,8 @@ def contract(project, layout):
     lines = [scope + "。新增顶层目录前说明职责和使用方。"]
     lines.extend(f"{path} 负责{role}。" for path, role in layout["tree"].items())
     if kind != "workspace":
+        lines.append(f"主干尽量在 3 层内，超过 {project.policy.get('max_depth', 5)} 层复核。数据、日志和评测记录除外。")
+        lines.append("交接时更新根目录 HANDOFF.md，记录当前进展、已完成、未解决问题和下一步。")
         dirs = {role: directory(project, "", role) for role in ("temp", "log", "cache")}
         lines.append(f"一次性脚本和随附日志放 {dirs['temp']}/<task>/，普通运行日志放 {dirs['log']}/，"
                      f"可重建缓存放 {dirs['cache']}/。三者默认留在本地。")
@@ -434,9 +438,11 @@ BLOCK_END = "<!-- repo-steward:end -->"
 
 def instruction_block(policy, lang):
     # Keep untrusted project names and policy values out of agent instructions.
+    depth = policy.get("max_depth", 5)
     if lang == "zh":
         lines = [
             "### 文件归属",
+            f"接手先读 HANDOFF.md，交接时原位更新进展、已完成、问题和下一步。主干尽量 3 层，超过 {depth} 层复核，数据、日志、评测记录除外。",
             "新建或移动文件前，先查所属模块、调用方和已有维护入口。测试沿用本包布局。",
             "一次性脚本和随附日志放在同一任务临时目录，默认用 `.tmp/<task>/`。保留正式运行证据。",
             "归属不清或跨模块迁移时，如有 Repo Steward 可用它核对路径。收尾只核对本次改动和受影响的引用。",
@@ -445,6 +451,8 @@ def instruction_block(policy, lang):
     else:
         lines = [
             "### File placement",
+            "Read HANDOFF.md on resuming work. Update progress, completed work, open issues and next steps at handoff.",
+            f"Aim for three directory levels and review beyond {depth}, excluding data, logs and evaluation records.",
             "Before adding or moving files, check the owning module, callers and existing files. Follow the package's test layout.",
             "Keep one-off scripts and their logs together under a task directory, defaulting to `.tmp/<task>/`. Preserve run evidence.",
             "For unclear ownership or cross-module moves, use Repo Steward if available. Review only your changes and affected references.",
@@ -507,6 +515,10 @@ def place(project, args):
     role = args.purpose
     if role == "summary":
         return {"action": "直接回复，长期结论更新已有文档"}
+    if role == "handoff":
+        if args.module or args.name not in (None, "HANDOFF.md"):
+            raise ValueError("交接使用项目根 HANDOFF.md")
+        args.name = "HANDOFF.md"
     name = relative(args.name)
     if "/" in name:
         raise ValueError("name 仅允许文件名")
@@ -851,6 +863,67 @@ def project_evidence(states, texts, publications):
     return dict(entries=entries, separate_entries=parallel, markdown_pdf_pairs=pairs)
 
 
+NON_TRUNK = set(OUTPUT_DIRS) | DATA | {"deps", "dependencies", "cache", "tmp", "log",
+                                       "eval-results", "eval_runs", "eval-runs", "coverage", "generated"}
+
+
+def trunk_depth(path, policy):
+    """Count parent directories below the project root. Exemptions apply only to layout hints."""
+    parts = path.casefold().split("/")[:-1]
+    if NON_TRUNK.intersection(parts):
+        return None
+    for role in ("temp", "cache", "log", "evidence"):
+        custom = policy.get("locations", {}).get(role)
+        if custom and "/" + relative(custom).casefold() + "/" in "/" + path.casefold():
+            return None
+    return len(parts)
+
+
+def depth_advice(paths, policy):
+    limit = policy.get("max_depth", 5)
+    return {p: depth for p in paths if (depth := trunk_depth(p, policy)) is not None and depth > limit}
+
+
+def structure(project, states):
+    folders = defaultdict(list)
+    depths = {}
+    tiny = []
+    for path, state in sorted(states.items()):
+        if state["kind"] != "file":
+            continue
+        depth = trunk_depth(path, project.policy)
+        if depth is None:
+            continue
+        folder = posixpath.dirname(path) or "."
+        depths[folder] = depth
+        if not path.lower().endswith((".md", ".mdx", ".rst", ".adoc")):
+            continue
+        name = posixpath.basename(path)
+        if name.casefold() in {"agents.md", "handoff.md", "readme.md", "skill.md", "index.md"}:
+            continue
+        try:
+            size = (project.root / path).lstat().st_size
+        except OSError:
+            project.errors.append(f"{path} 无法读取大小")
+            continue
+        folders[folder].append((path, size))
+        if size <= 128:
+            tiny.append(path)
+    clusters = []
+    for folder, docs in folders.items():
+        small = [path for path, size in docs if size <= 2048]
+        numbered = [p for p, _ in docs if re.match(r"\d+[-_. ]", posixpath.basename(p))]
+        if len(small) >= 3 or len(docs) >= 8 or len(numbered) >= 5:
+            clusters.append(dict(directory=folder, count=len(docs), small=small, numbered=len(numbered),
+                                 paths=[p for p, _ in docs]))
+    handoffs = sorted(p for p, s in states.items() if s["kind"] == "file"
+                      and posixpath.basename(p).casefold() == "handoff.md" and trunk_depth(p, project.policy) is not None)
+    limit = project.policy.get("max_depth", 5)
+    return dict(handoffs=handoffs, limit=limit, deepest=max(depths.values(), default=0),
+                deep_directories={p: n for p, n in depths.items() if n > limit},
+                document_clusters=clusters, tiny_documents=tiny)
+
+
 def audit_map(project, states, texts, hashes):
     """Describe visible top-level areas. Only explicitly reviewed texts supply content evidence."""
     locations = project.policy.get("locations", {})
@@ -936,6 +1009,7 @@ def review(project, args, previous):
             publications = publication_links(project, texts)
             result["map"]["publications"] = publications
             result["map"].update(project_evidence(states, texts, publications))
+            result["map"]["structure"] = structure(project, states)
     items = findings(project, states, before, texts, audit, staged)
     if audit and args.map and not shallow:
         for issue in publications["issues"]:
@@ -966,12 +1040,54 @@ def digest(path):
     return h.hexdigest()
 
 
+def move_links(project, texts):
+    """Resolve simple document links and literal project-relative JSON values."""
+    for doc, text in texts.items():
+        ext = posixpath.splitext(doc)[1].lower()
+        if ext == ".md":
+            links = MD_LINK.findall(text)
+        elif ext in (".htm", ".html"):
+            parser = LocalHTML()
+            try:
+                parser.feed(text)
+                parser.close()
+            except (ValueError, AssertionError):
+                project.errors.append(f"{doc} HTML 解析不完整")
+                continue
+            if parser.has_base:
+                project.skips[doc] = "base href 需单独核实"
+                continue
+            links = [link for _, link in parser.targets]
+        elif ext == ".json":
+            try:
+                stack = [json.loads(text, object_pairs_hook=unique)]
+            except (ValueError, RecursionError):
+                project.errors.append(f"{doc} JSON 解析不完整")
+                continue
+            while stack:
+                item = stack.pop()
+                if isinstance(item, dict):
+                    stack.extend(item.values())
+                elif isinstance(item, list):
+                    stack.extend(item)
+                elif isinstance(item, str):
+                    yield doc, item.replace("\\", "/").removeprefix("./")
+            continue
+        else:
+            continue
+        for link in links:
+            target = link_target(doc, link)
+            if target and target != ".":
+                yield doc, target
+
+
 def after_move(project, previous):
     """Verify a pure relocation against the last pre-move verification, without granting a new baseline."""
     moves = previous.get("moves")
     before = previous.get("states")
     refs = previous.get("references")
     if (not isinstance(moves, list) or not moves or previous.get("pending") != len(moves)
+            or not isinstance(previous.get("links"), list)
             or not isinstance(before, dict) or not isinstance(refs, dict)):
         raise ValueError("需要执行前整批复核通过的计划")
     mapping = {}
@@ -1002,10 +1118,13 @@ def after_move(project, previous):
             old, new = link_target(src, link), link_target(dst, link)
             if old and mapping.get(old, old) != new:
                 retargeted.append(dict(document=dst, before=old, after=new))
-    passed = (not project.errors and not broken and not retargeted
+    actual = Counter(move_links(project, texts))
+    expected = Counter((current[doc], mapping.get(path, path)) for doc, path in previous["links"])
+    lost = [dict(document=doc, expected=path, count=n) for (doc, path), n in (expected - actual).items()]
+    passed = (not project.errors and not broken and not retargeted and not lost
               and all(r["source_kind"] == "missing" and r["hash_matches"] for r in results))
     return dict(relocations=results, changed_references=changed, broken_links=broken,
-                retargeted_links=retargeted, passed=passed)
+                retargeted_links=retargeted, missing_references=lost, passed=passed)
 
 
 def plan(project, args, previous):
@@ -1027,6 +1146,9 @@ def plan(project, args, previous):
         pairs = [(relative(a), relative(b)) for a, b in args.move]
     hashes = {}
     texts = references(project, args.ref, hashes)
+    sources = {src for src, _ in pairs}
+    links = [(doc, path) for doc, path in move_links(project, texts)
+             if path in sources or (doc in sources and not doc.lower().endswith(".json"))]
     paths = [p.casefold() for pair in pairs for p in pair]
     states = {p: {"kind": project.inspect(p)} for pair in pairs for p in pair}
     if args.verify:
@@ -1048,7 +1170,7 @@ def plan(project, args, previous):
         if any(paths.count(p) > 1 or any(q.startswith(p + "/") or p.startswith(q + "/") for q in paths)
                for p in (src.casefold(), dst.casefold())):
             reasons.append("批次路径重叠或大小写冲突")
-        if any(posixpath.basename(p).casefold() in {POLICY, "agents.md"} for p in (src, dst)):
+        if any(posixpath.basename(p).casefold() in {POLICY, "agents.md", "handoff.md"} for p in (src, dst)):
             reasons.append("治理文件需专门审查")
         if src_state["kind"] == "file":
             row["sha256"] = digest(project.root / src)
@@ -1082,7 +1204,7 @@ def plan(project, args, previous):
         row.update(status="暂停" if reasons else "待人工核准", conflicts=reasons)
         moves.append(row)
     pending = sum(m["status"] == "待人工核准" for m in moves)
-    result = {"moves": moves, "references": hashes, "pending": pending}
+    result = {"moves": moves, "references": hashes, "pending": pending, "links": links}
     if args.verify and pending == len(moves) and not project.errors:
         result["states"] = states
     return result
@@ -1115,7 +1237,7 @@ def parser():
             p.add_argument("--check", action="store_true", help="约定缺失或不同步时退出 1 / require current block")
         if name == "place":
             p.add_argument("--snapshot", action="store_true", help="同时记录唯一候选路径的写前状态")
-            p.add_argument("--name", required=True)
+            p.add_argument("--name", help="文件名，summary 和 handoff 可省略")
             p.add_argument("--purpose", required=True, choices=LOCATIONS)
             p.add_argument("--module")
             p.add_argument("--task")
@@ -1188,6 +1310,17 @@ def execute(args):
         body = plan(project, args, previous)
     else:
         body = review(project, args, previous)
+    proposed = []
+    if cmd == "snapshot" and args.new:
+        proposed = args.new
+    elif cmd == "place" and body.get("kind") == "missing":
+        proposed = [body["path"]]
+    elif cmd == "plan" and not args.after:
+        proposed = [row["to"] for row in body["moves"]]
+    elif cmd == "check":
+        proposed = [p for p, s in body["states"].items() if s["kind"] == "file"]
+    if warnings := depth_advice(proposed, project.policy):
+        body["depth_advice"] = warnings
     blocked = bool(body.get("conflicts")) or any(item["block"] for item in body.get("findings", []))
     if cmd == "contract":
         blocked = body["status"] == "invalid" or (args.check and body["status"] != "current")
@@ -1216,6 +1349,8 @@ def display(out):
             print(error)
         return
     if "findings" in out:
+        if out.get("depth_advice"):
+            print("主干目录深度建议复核", out["depth_advice"])
         if out.get("parent_coverage"):
             coverage = out["parent_coverage"]
             print("上级 Git 项目子树，索引", coverage["indexed"], "可见已跟踪", coverage["tracked_visible"],
@@ -1225,6 +1360,14 @@ def display(out):
         if "map" in out:
             layout = out["map"]
             if "entries" in layout:
+                shape = layout["structure"]
+                print("交接文件", shape["handoffs"], "主干最深", shape["deepest"], "复核阈值", shape["limit"])
+                for folder, depth in list(shape["deep_directories"].items())[:5]:
+                    print("主干较深", depth, folder)
+                for group in shape["document_clusters"][:8]:
+                    print("文档集中，核对是否需要整合", group["directory"], group["count"], "份，短文档", len(group["small"]))
+                if shape["tiny_documents"]:
+                    print("极短文档待核实", shape["tiny_documents"][:8])
                 entries = layout["entries"]
                 print("根级 README", entries["readmes"], "项目指令", entries["instructions"],
                       "编号文档", len(entries["numbered_notes"]), "机器规则", entries["policy"])

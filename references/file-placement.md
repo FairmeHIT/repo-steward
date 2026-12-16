@@ -7,6 +7,7 @@
 | ROLE | 同一任务中的选择 |
 |---|---|
 | summary | 简短说明直接回复，长期决策更新现有设计或 ADR |
+| handoff | 项目根 HANDOFF.md，复用已有交接，handoff 和 summary 可省略 --name |
 | temp | 一次性 probe.py 或 response.png，传 --task timeout，放 .tmp/timeout/ |
 | tool | 复用诊断程序先查 tools/、scripts/ |
 | test | 回归用例先查 tests/、test/、__tests__/ 或框架约定的就近测试 |

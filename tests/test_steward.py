@@ -751,6 +751,75 @@ class Steward(unittest.TestCase):
         intro.rename(self.root / "docs/intro.md")
         self.assertTrue(self.call("plan", "--after", "-", data=before)["passed"])
 
+    def test_handoff_and_temporary_files(self):
+        self.assertNotIn("path", self.call("place", "--purpose", "summary"))
+        self.assertEqual(self.call("place", "--purpose", "handoff")["path"], "HANDOFF.md")
+        self.call("place", "--purpose", "handoff", "--module", "src", code=2)
+        self.assertFalse(self.inventory())
+        self.write("HANDOFF.md")
+        self.write(".repo-steward.json", '{"version":1,"locations":{"temp":"scratch"}}')
+        self.assertEqual(self.call("place", "--purpose", "handoff")["kind"], "file")
+        for name in ["probe.py", "trace.log"]:
+            candidate = self.call("place", "--purpose", "temp", "--task", "io", "--name", name)
+            self.assertEqual(candidate["path"], "scratch/io/" + name)
+        self.assertEqual(self.call("audit", "--map")["map"]["structure"]["handoffs"], ["HANDOFF.md"])
+
+    def test_depth_is_advisory_and_exempts_local_outputs(self):
+        self.write(".repo-steward.json", '{"version":1,"max_depth":3,"locations":{"temp":"localwork"}}')
+        for area in ("docs", "data", "logs", "runs", "deps", "localwork", "eval-runs"):
+            self.write(area + "/a/b/c/doc.md")
+        self.write("src/a/b/mod.py")
+        shape = self.call("audit", "--map")["map"]["structure"]
+        self.assertEqual(shape["deep_directories"], {"docs/a/b/c": 4})
+        self.assertEqual(shape["deepest"], 4)
+        target = "src/a/b/c/mod.py"
+        self.assertEqual(self.call("snapshot", "--new", target)["depth_advice"], {target: 4})
+        self.assertIn(target, self.call("plan", "--move", "src/a/b/mod.py", target)["depth_advice"])
+        self.assertIn(target, self.call("place", "--module", "src/a/b/c", "--name", "mod.py",
+                                        "--purpose", "entry")["depth_advice"])
+        self.write(target)
+        self.assertIn(target, self.call("check", "--path", target)["depth_advice"])
+        for value in [2, 6, True, 3.5]:
+            self.write(".repo-steward.json", json.dumps(dict(version=1, max_depth=value)))
+            self.call("audit", code=2)
+
+    def test_fragment_candidates_are_not_policy_violations(self):
+        self.write("docs/README.md")
+        self.write("docs/test-write-probe.md", "test")
+        for i in range(3):
+            self.write(f"docs/note{i}.md", "a"*1500)
+            self.write(f"logs/record{i}.md")
+        for i in range(8):
+            self.write(f"slides/{i}-card.md", "x"*2600)
+        initial = self.inventory()
+        report = self.call("audit", "--map")
+        shape = report["map"]["structure"]
+        self.assertEqual(shape["tiny_documents"], ["docs/test-write-probe.md"])
+        self.assertEqual([(g["directory"], g["count"]) for g in shape["document_clusters"]],
+                         [("docs", 4), ("slides", 8)])
+        self.assertEqual(initial, self.inventory())
+        self.assertEqual(report["findings"], [])
+
+    def test_after_rejects_wrong_existing_markdown_html_and_json_targets(self):
+        src = self.write("old.md")
+        self.write("other.md")
+        refs = ["README.md", "index.html", "catalog.json"]
+        def update(target):
+            self.write(refs[0], f"[x]({target}#abc)")
+            self.write(refs[1], f'<a href="{target}?v=1">x</a>')
+            self.write(refs[2], json.dumps({"assets": [{"source": target}]}))
+        update("old.md")
+        preview = self.call("plan", "--move", "old.md", "new.md",
+                            *[a for ref in refs for a in ("--ref", ref)])
+        before = self.call("plan", "--verify", "-", data=preview)
+        src.rename(self.root / "new.md")
+        update("other.md")
+        wrong = self.call("plan", "--after", "-", data=before, code=1)
+        self.assertEqual({m["document"] for m in wrong["missing_references"]}, set(refs))
+        self.assertEqual(wrong["broken_links"], [])
+        update("new.md")
+        self.assertTrue(self.call("plan", "--after", "-", data=before)["passed"])
+
     def test_clashes(self):
         self.write("a")
         self.write("b")

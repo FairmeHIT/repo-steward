@@ -126,6 +126,10 @@ When choosing a single file, `place --root . --purpose test --name test_io.py --
 <a id="check"></a>
 ### 🔎 Check only your changes
 
+Keep short experiments in memory or use standard input. For files needed across steps, `place --root . --purpose temp --task timeout --name probe.py` suggests `.tmp/timeout/probe.py`. Confirm the directory is ignored. The CLI never creates or cleans it.
+
+For a session handoff, use `place --root . --purpose handoff`. Maintain one [HANDOFF.md](HANDOFF.md) with current progress, completed work, open issues and next steps. Reuse an equivalent project entry when one exists. A read-only review can hand off in chat.
+
 **Know where the files belong?** Check them together before writing. Use `--new` for each file you intend to create and `--path` for files whose current state you want to record.
 
 ```sh
@@ -163,6 +167,10 @@ Pass reviewed public documents with `--ref`. To check outgoing links in a change
 
 <a id="audit"></a>
 ### 🗂️ Audit a repository
+
+Use `audit --root . --map --json` to review `map.structure`. It lists handoff files, clusters of documents, very short files and deep directories. Check readers, generators and inbound links before consolidating. Keep independent sources and use an index when appropriate.
+
+Aim for three levels below the project root. The optional policy field `"max_depth": 5` sets the advisory threshold from 3 to 5. Data, logs, evaluation records and common output directories are exempt. Proposed paths beyond the threshold produce `depth_advice`.
 
 Use `audit --root .` for a short report or add `--json` for all findings, skipped paths, and errors. A repeated filename is a lead to investigate. Check its role and callers before merging anything.
 
@@ -202,6 +210,8 @@ If every move passes verification, the verified JSON includes `states` for both 
 After an authorized move with unchanged file contents, run `$verified | python -I -S -B $cli plan --root . --after - --json`. It checks that each source is gone, destination bytes match and reviewed links still resolve. Include a moving Markdown file in the original `--ref` list to detect links that silently point to a different file. Review changed callers and possible references to old names separately.
 
 </details>
+
+Include reviewed callers in the original `--ref` list. `plan --after` compares expected targets and counts for simple Markdown links, static HTML links and exact project-relative path values in JSON. Review `missing_references` even when a replacement link opens successfully. Verify anchors, dynamic consumers and merged content separately.
 
 The CLI never moves, deletes, stages, or commits files. An authorized person or agent performs the move and updates references. Simple Markdown link checks cannot verify anchors, dynamic imports, or external consumers. [Verification and rollback →](references/audit-and-repair.md)
 

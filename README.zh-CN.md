@@ -126,6 +126,10 @@ python3 -I -S -B scripts/repo_steward.py contract --root . --entry AGENTS.md --l
 <a id="check"></a>
 ### 🔎 只检查本次改动
 
+短期探索优先用内存或标准输入。跨步骤复用的文件用 `place --root . --purpose temp --task timeout --name probe.py` 选址，默认放在 `.tmp/timeout/probe.py`。请确认忽略规则。CLI 不会自动创建或清理目录。
+
+用 `place --root . --purpose handoff` 定位交接入口。项目根维护一份 [HANDOFF.md](HANDOFF.md)，记录当前进度、已完成、未解决问题和下一步。已有等价入口时复用。只读体检直接在对话中交接。
+
 **已经选好位置？** 写入前可以一次检查整批路径。每个拟新建文件用一次 `--new`，只需记录当前状态的文件用 `--path`。
 
 ```sh
@@ -163,6 +167,10 @@ $before | python -I -S -B $cli check --root . --path tests/test_io.py --baseline
 
 <a id="audit"></a>
 ### 🗂️ 只读体检
+
+运行 `audit --root . --map --json` 查看 `map.structure`，核对交接文件、文档集中目录、极短文件和过深目录。整合前核实读者、生成器和引用方。独立资料可通过索引聚合。
+
+从项目根起算，主干尽量控制在 3 层。可选策略字段 `"max_depth": 5` 将提醒阈值设为 3 至 5。数据、日志、评测记录和常见产物目录除外。拟写路径超出阈值时返回 `depth_advice`，不强制阻断。
 
 运行 `audit --root .` 获取简报，加 `--json` 查看所有发现、跳过项和错误。同名文件只是排查线索，合并前先核实各自的职责和调用方。
 
@@ -202,6 +210,8 @@ $verified | ConvertFrom-Json | Select-Object -ExpandProperty moves
 经授权完成纯搬迁后，运行 `$verified | python -I -S -B $cli plan --root . --after - --json`。检查旧址是否空闲、目标字节是否一致、核对范围内的链接是否有效。预览时将要移动的 Markdown 源文件也列为 `--ref`，可发现搬迁后仍能打开却指向其他文件的相对链接。另行审阅引用方改动和可能的旧址引用。
 
 </details>
+
+预览时通过 `--ref` 提供已核实可读的引用方。`plan --after` 会比对简单 Markdown 链接、静态 HTML 链接和 JSON 中精确匹配的项目相对路径值，核对预期目标与出现次数。即使链接能打开，也应复核 `missing_references`。锚点、动态调用和合并后的内容需要单独验收。
 
 CLI 不会移动、删除、暂存或提交文件。由获得授权的人或 Agent 执行迁移并同步更新引用。简单的 Markdown 链接检查无法验证锚点、动态导入或外部调用。[验证与回退 →](references/audit-and-repair.md)
 
