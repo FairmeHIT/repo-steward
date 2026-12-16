@@ -13,7 +13,7 @@ import subprocess
 import sys
 from urllib.parse import unquote
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 POLICY = ".repo-steward.json"
 DEVICES = re.compile(r"(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])", re.I)
 EXCLUDED = {".git", ".hg", ".svn", "node_modules", "vendor", "third_party",
@@ -314,7 +314,7 @@ class Project:
                         states[p]["tracked"] = True
                 for state in states.values():
                     state.setdefault("tracked", False)
-                outputs = [p + "/" for p in ("dist", "release", "build", "out")
+                outputs = [p + "/" for p in ("dist", "release", "build", "out", ".tmp", ".cache", "logs")
                            if states.get(p, {}).get("kind") == "dir"]
                 if outputs:
                     ignored = tuple(self.run_git("check-ignore", "--no-index", "--", *outputs))
@@ -629,7 +629,8 @@ def findings(project, states, before, texts, audit, staged=False):
                     now["referenced_by"] = refs
                 else:
                     add(path, "根目录散落候选", "可能混淆入口和过程文件", "先查入口，临时用途可选 .tmp/<任务>/")
-        if re.search(r"([_-](final|copy|v\d+)|最终版|副本)(?=\.[^.]+$|$)", name, re.I):
+        if not now.get("ignored_output") and re.search(
+                r"([_-](final|copy|v\d+)|最终版|副本)(?=\.[^.]+$|$)", name, re.I):
             add(path, "版本副本候选", "维护入口不清", "与权威版本及发布记录比对")
         if path.startswith(("src/", "lib/")) and name.endswith((".log", ".tmp")):
             add(path, "目录职责", "运行文件混入源码", "核实证据属性，再考虑 logs/ 或 .tmp/")
@@ -681,6 +682,36 @@ def preflight(project, states, new):
     return result
 
 
+def audit_map(project, states, texts, hashes):
+    """Describe visible top-level areas. Only explicitly reviewed texts supply content evidence."""
+    locations = project.policy.get("locations", {})
+    areas = {}
+    for path, state in sorted(states.items()):
+        if state["kind"] != "file":
+            continue
+        area = path.split("/", 1)[0] if "/" in path else "."
+        if area not in areas:
+            areas[area] = dict(files=0, ignored_outputs=0, tracked=0 if "tracked" in state else None,
+                               configured={k: v for k, v in locations.items() if relative(v).split("/")[0] == area},
+                               hints=[r for r, options in LOCATIONS.items() if area in options])
+        row = areas[area]
+        row["files"] += 1
+        row["ignored_outputs"] += int(state.get("ignored_output", False))
+        if state.get("tracked"):
+            row["tracked"] += 1
+    by_hash = defaultdict(list)
+    for path, sha in sorted(hashes.items()):
+        if texts[path].strip():
+            by_hash[sha].append(path)
+    links = {}
+    for path, content in texts.items():
+        if path.lower().endswith(".md"):
+            targets = {link_target(path, link) for link in MD_LINK.findall(content)}
+            links[path] = sorted(p for p in targets if p in states and states[p]["kind"] == "file")
+    return dict(areas=areas, identical=[paths for paths in by_hash.values() if len(paths) > 1],
+                links=links)
+
+
 def review(project, args, previous):
     audit = args.command == "audit"
     staged = args.command == "check" and args.staged
@@ -724,7 +755,10 @@ def review(project, args, previous):
             not isinstance(v, dict) or v.get("kind") not in ("file", "dir", "missing", "blocked", "protected")
             or not isinstance(v.get("git", ""), str) for v in before.values()):
         raise ValueError("无效快照")
-    texts = references(project, args.ref)
+    hashes = {} if audit and args.map else None
+    texts = references(project, args.ref, hashes)
+    if hashes is not None:
+        result["map"] = audit_map(project, states, texts, hashes)
     items = findings(project, states, before, texts, audit, staged)
     groups = defaultdict(list)
     for item in items:
@@ -750,7 +784,53 @@ def digest(path):
     return h.hexdigest()
 
 
+def after_move(project, previous):
+    """Verify a pure relocation against the last pre-move verification, without granting a new baseline."""
+    moves = previous.get("moves")
+    before = previous.get("states")
+    refs = previous.get("references")
+    if (not isinstance(moves, list) or not moves or previous.get("pending") != len(moves)
+            or not isinstance(before, dict) or not isinstance(refs, dict)):
+        raise ValueError("需要执行前整批复核通过的计划")
+    mapping = {}
+    for row in moves:
+        src, dst = relative(row["from"]), relative(row["to"])
+        if (row.get("conflicts") != [] or not re.fullmatch("[0-9a-f]{64}", row["sha256"])
+                or before[src]["kind"] != "file" or before[dst]["kind"] != "missing"):
+            raise ValueError("缺少有效迁移基线")
+        mapping[src] = dst
+    hashes = {}
+    current = {p: mapping.get(p, p) for p in refs}
+    texts = references(project, current.values(), hashes)
+    changed = [p for old, p in current.items() if p in hashes and hashes[p] != refs[old]]
+    results = []
+    for row in moves:
+        src, dst = row["from"], row["to"]
+        old, new = project.inspect(src), project.inspect(dst)
+        matched = new == "file" and digest(project.root / dst) == row["sha256"]
+        results.append(dict(source=src, destination=dst, source_kind=old, destination_kind=new,
+                            hash_matches=matched, possible_old_callers=callers(src, texts)))
+    scope = set(mapping) | set(mapping.values()) | set(changed)
+    broken = [dict(document=p, target=t) for p, t in broken_links(project, texts, scope)]
+    retargeted = []
+    for src, dst in mapping.items():
+        if dst not in texts or not src.lower().endswith(".md") or hashes[dst] != refs[src]:
+            continue
+        for link in MD_LINK.findall(texts[dst]):
+            old, new = link_target(src, link), link_target(dst, link)
+            if old and mapping.get(old, old) != new:
+                retargeted.append(dict(document=dst, before=old, after=new))
+    passed = (not project.errors and not broken and not retargeted
+              and all(r["source_kind"] == "missing" and r["hash_matches"] for r in results))
+    return dict(relocations=results, changed_references=changed, broken_links=broken,
+                retargeted_links=retargeted, passed=passed)
+
+
 def plan(project, args, previous):
+    if args.after:
+        if args.move or args.ref or args.verify:
+            raise ValueError("--after 只接受执行前复核结果")
+        return after_move(project, previous)
     if args.verify:
         if args.move or args.ref or not isinstance(previous.get("references"), dict):
             raise ValueError("复查使用原计划的路径与引用")
@@ -870,10 +950,12 @@ def parser():
             p.add_argument("--baseline", choices=["-"], help="读取 snapshot、带快照的选址或复核通过的计划 JSON")
         if name == "audit":
             p.add_argument("--scope", choices=["auto", "project", "workspace"], default="auto")
+            p.add_argument("--map", action="store_true", help="目录概览、已声明文本的相同内容和文档链接")
         if name == "plan":
             p.add_argument("--move", nargs=2, action="append", metavar=("FROM", "TO"))
             p.add_argument("--reason", default="按指定映射预览，归属待核实")
             p.add_argument("--verify", choices=["-"], help="从标准输入读取原计划，复查变化")
+            p.add_argument("--after", choices=["-"], help="从标准输入读取执行前复核结果，检查纯搬迁结果")
     return cli
 
 
@@ -886,7 +968,7 @@ def execute(args):
     cmd = args.command
     previous = {}
     header = dict(root=str(project.root), policy=project.policy, format=1, git_root=project.git)
-    if getattr(args, "baseline", None) or getattr(args, "verify", None):
+    if getattr(args, "baseline", None) or getattr(args, "verify", None) or getattr(args, "after", None):
         previous = json.load(sys.stdin, object_pairs_hook=unique)
         expected = ("snapshot", "place", "plan") if cmd == "check" else ("plan",)
         if (isinstance(previous, dict) and previous.get("root") == header["root"]
@@ -926,6 +1008,8 @@ def execute(args):
     blocked = bool(body.get("conflicts")) or any(item["block"] for item in body.get("findings", []))
     if cmd == "contract":
         blocked = body["status"] == "invalid" or (args.check and body["status"] != "current")
+    if cmd == "plan" and args.after:
+        blocked = not body["passed"]
     code = 3 if project.errors else int(blocked)
     return dict(**header, command=cmd, **body,
                 skipped=project.skips, errors=project.errors, exit_code=code)
@@ -950,6 +1034,15 @@ def display(out):
         return
     if "findings" in out:
         print(f"检查 {out['inspected']} 项，发现 {len(out['findings'])} 条，引用文本 {len(out['references'])} 份")
+        if "map" in out:
+            layout = out["map"]
+            for area, row in layout["areas"].items():
+                print(area, "可见文件", row["files"], "位置配置", row["configured"], "名称线索", row["hints"])
+            for paths in layout["identical"]:
+                print("所选文本字节相同，分别核实使用方", "、".join(paths))
+            for doc, targets in layout["links"].items():
+                if targets:
+                    print(doc, "链接到", "、".join(targets))
         for rule in out["top"]:
             row = next(f for f in out["findings"] if f["rule"] == rule)
             paths = out["groups"][rule]
@@ -961,7 +1054,7 @@ def display(out):
         for path, refs in out["referenced_root"].items():
             print("根文件原位核实", path, "可能引用方", "、".join(refs))
         if out["ignored_outputs"]:
-            print("同名检查排除 Git 忽略的输出目录文件", out["ignored_outputs"], "项")
+            print("同名和版本副本检查排除 Git 忽略的产物", out["ignored_outputs"], "项")
         for key in ("boundaries", "registered", "unknown", "outside_task"):
             if out.get(key):
                 print(key, "、".join(out[key][:10]))

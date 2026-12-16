@@ -501,6 +501,47 @@ class Steward(unittest.TestCase):
         self.assertEqual(report["referenced_root"], {"debug.py": ["deploy.ps1"]})
         self.assertNotIn("根目录散落候选", report["groups"])
 
+    def test_map_limits_evidence_to_selected_public_files(self):
+        self.write(".repo-steward.json", '{"version":1,"locations":{"tool":"dev/bin"}}')
+        self.write("README.md", "[guide](docs/guide.md) [data](runs/out.md)")
+        self.write("runs/out.md")
+        self.write("docs/guide.md", "public guide")
+        self.write("dev/bin/manual.txt", "public guide")
+        self.write("other.md", "public guide")
+        self.write("a.md", " ")
+        self.write("b.md", " ")
+        initial = self.inventory()
+        flags = ["--ref", "README.md", "--ref", "docs/guide.md", "--ref", "dev/bin/manual.txt",
+                 "--ref", "a.md", "--ref", "b.md"]
+        layout = self.call("audit", "--map", *flags)["map"]
+        self.assertEqual(layout["identical"], [["dev/bin/manual.txt", "docs/guide.md"]])
+        self.assertEqual(layout["links"]["README.md"], ["docs/guide.md"])
+        self.assertEqual(layout["areas"]["dev"]["configured"], {"tool": "dev/bin"})
+        self.assertIn("doc", layout["areas"]["docs"]["hints"])
+        self.assertNotIn("runs", layout["areas"])
+        self.assertIsNone(layout["areas"]["docs"]["tracked"])
+        self.assertNotIn("map", self.call("audit"))
+        self.assertIn("runs", self.call("audit", "--map", "--ref", "runs/out.md", code=3)["skipped"])
+        self.assertEqual(self.inventory(), initial)
+
+    @unittest.skipUnless(shutil.which("git"), "git unavailable")
+    def test_ignored_scratch_does_not_hide_policy_or_tracked_files(self):
+        self.git("init", "-q")
+        self.write(".gitignore", ".tmp/\n.cache/\nlogs/\n")
+        self.policy()
+        for p in [".tmp/c/test_x.py", "tests/test_x.py", ".tmp/c/draft_v2.md", "logs/kept_copy.md",
+                  "docs/kept_copy.md", ".cache/test_x.py"]:
+            self.write(p)
+        self.git("add", "-f", "--", "logs/kept_copy.md")
+        report = self.call("audit", "--map")
+        self.assertEqual(report["ignored_outputs"], 3)
+        self.assertEqual(report["map"]["areas"]["logs"]["tracked"], 1)
+        self.assertEqual(sorted(report["groups"]["only_in test_*.py"]), [".cache/test_x.py", ".tmp/c/test_x.py"])
+        self.assertEqual(len(report["groups"]["同名候选"]), 1)
+        self.assertIn("logs/kept_copy.md", report["groups"]["版本副本候选"])
+        self.assertNotIn(".tmp/c/draft_v2.md", report["groups"]["版本副本候选"])
+        self.assertIn(".tmp/c/draft_v2.md", self.call("audit", "--no-git")["groups"]["版本副本候选"])
+
     def test_multiple_skill_packages_and_test_names(self):
         for name in ["audit", "release"]:
             self.write(f".agents/skills/{name}/SKILL.md")
@@ -564,6 +605,64 @@ class Steward(unittest.TestCase):
         (self.root / "new.md").rename(guide)
         self.write("README.md", "[guide](old.md)")
         self.assertEqual(verify()["pending"], 1)
+
+    def test_after_requires_verified_whole_batch_and_correct_bytes(self):
+        first = self.write("a.md", "a")
+        second = self.write("b.md", "b")
+        preview = self.call("plan", "--move", "a.md", "c.md", "--move", "b.md", "d.md")
+        args = ("plan", "--after", "-")
+        self.call(*args, data=preview, code=2)
+        before = self.call("plan", "--verify", "-", data=preview)
+        self.call(*args, "--ref", "a.md", data=before, code=2)
+        first.rename(self.root / "c.md")
+        partial = self.call(*args, data=before, code=1)
+        self.assertEqual([r["hash_matches"] for r in partial["relocations"]], [True, False])
+        second.rename(self.root / "d.md")
+        self.write("d.md", "changed")
+        self.assertFalse(self.call(*args, data=before, code=1)["passed"])
+        self.write("d.md", "b")
+        initial = self.inventory()
+        result = self.call(*args, data=before)
+        self.assertTrue(result["passed"])
+        self.assertNotIn("states", result)
+        self.assertEqual(self.inventory(), initial)
+        self.write("b.md", "unexpected")
+        self.call(*args, data=before, code=1)
+
+    def test_after_reports_stale_links_and_changed_callers(self):
+        source = self.write("old.md", "guide")
+        ref = self.write("README.md", "[guide](old.md)")
+        preview = self.call("plan", "--move", "old.md", "new.md", "--ref", "README.md")
+        before = self.call("plan", "--verify", "-", data=preview)
+        source.rename(self.root / "new.md")
+        args = ("plan", "--after", "-")
+        result = self.call(*args, data=before, code=1)
+        self.assertEqual(result["broken_links"][0]["target"], "old.md")
+        self.assertEqual(result["relocations"][0]["possible_old_callers"], ["README.md"])
+        self.write("README.md", "[guide](new.md)")
+        self.assertEqual(self.call(*args, data=before)["changed_references"], ["README.md"])
+        ref.unlink()
+        self.assertFalse(self.call(*args, data=before, code=3)["passed"])
+
+    def test_after_detects_silent_markdown_retargeting(self):
+        guide = self.write("guide.md", "[intro](intro.md)")
+        intro = self.write("intro.md", "correct")
+        wrong = self.write("docs/intro.md", "unrelated")
+        flags = ("plan", "--move", "guide.md", "docs/guide.md", "--ref", "guide.md")
+        preview = self.call(*flags)
+        before = self.call("plan", "--verify", "-", data=preview)
+        guide.rename(self.root / "docs/guide.md")
+        result = self.call("plan", "--after", "-", data=before, code=1)
+        self.assertFalse(result["broken_links"])
+        self.assertEqual(result["retargeted_links"], [
+            {"document": "docs/guide.md", "before": "intro.md", "after": "docs/intro.md"}])
+        (self.root / "docs/guide.md").rename(guide)
+        wrong.unlink()
+        preview = self.call(*flags, "--move", "intro.md", "docs/intro.md")
+        before = self.call("plan", "--verify", "-", data=preview)
+        guide.rename(self.root / "docs/guide.md")
+        intro.rename(self.root / "docs/intro.md")
+        self.assertTrue(self.call("plan", "--after", "-", data=before)["passed"])
 
     def test_clashes(self):
         self.write("a")

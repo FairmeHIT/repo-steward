@@ -166,6 +166,14 @@ $before | python -I -S -B $cli check --root . --path tests/test_io.py --baseline
 
 运行 `audit --root .` 获取简报，加 `--json` 查看所有发现、跳过项和错误。同名文件只是排查线索，合并前先核实各自的职责和调用方。
 
+```sh
+python3 -I -S -B scripts/repo_steward.py audit --root . --map --ref README.md --ref SKILL.md --json
+```
+
+`map.areas` 区分项目配置和目录名称线索。`map.links` 展示指向可见文件的 Markdown 本地链接。`map.identical` 仅对 `--ref` 指定的非空白文本进行字节比对。即使内容相同，也要核实各自的使用方。
+
+Git 模式下，同名和版本副本提示会排除被忽略的顶层 `.tmp`、`.cache`、`logs`、`dist`、`release`、`build` 和 `out` 目录中的未跟踪文件。明确规则仍然生效。
+
 存在 `.workspace/` 时，自动范围只覆盖顶层和可选登记文件 `.workspace/projects.json`。登记格式为 `{"projects":[{"path":"app"}]}`。要深入某个项目，用 `--root` 指向该项目根。
 
 <a id="plan"></a>
@@ -186,6 +194,8 @@ $verified | ConvertFrom-Json | Select-Object -ExpandProperty moves
 预览时计算源文件的 SHA-256。复核时检查源文件、目标和已指定的引用方是否变化。示例会将两份 README 都保留在原位。
 
 仅当整批复核通过时，复核结果才包含移动两端和已核对引用方的 `states`。保留执行前的完整结果，收尾时作为 `check --baseline -` 的输入，仅列实际改动路径。初始预览或复核失败的结果不能充当基线。
+
+经授权完成纯搬迁后，运行 `$verified | python -I -S -B $cli plan --root . --after - --json`。检查旧址是否空闲、目标字节是否一致、核对范围内的链接是否有效。预览时将要移动的 Markdown 源文件也列为 `--ref`，可发现搬迁后仍能打开却指向其他文件的相对链接。另行审阅引用方改动和可能的旧址引用。
 
 </details>
 
@@ -225,7 +235,7 @@ CLI 不会移动、删除、暂存或提交文件。由获得授权的人或 Age
 | 退出码 | 含义 |
 | --- | --- |
 | `0` | 命令完成。仍需查看建议、跳过项和计划冲突。 |
-| `1` | 写前冲突、新增明确违规、契约标记异常，或 `contract --check` 发现约定缺失或过期。 |
+| `1` | 写前冲突、新增明确违规、`plan --after` 验证失败、契约标记异常，或 `contract --check` 发现约定缺失或过期。 |
 | `2` | 参数、规则或输入无效。 |
 | `3` | 检查不完整，查看具体错误。 |
 

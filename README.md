@@ -166,6 +166,14 @@ Pass reviewed public documents with `--ref`. To check outgoing links in a change
 
 Use `audit --root .` for a short report or add `--json` for all findings, skipped paths, and errors. A repeated filename is a lead to investigate. Check its role and callers before merging anything.
 
+```sh
+python3 -I -S -B scripts/repo_steward.py audit --root . --map --ref README.md --ref SKILL.md --json
+```
+
+`map.areas` separates configured locations from directory name hints. `map.links` shows local Markdown links to visible files. `map.identical` groups byte-identical, nonblank texts among the files explicitly supplied with `--ref`. Independent copies can serve different consumers.
+
+In Git mode, duplicate-name and version-copy hints skip untracked files under ignored top-level `.tmp`, `.cache`, `logs`, `dist`, `release`, `build` and `out` directories. Explicit rules still apply.
+
 With `.workspace/` present, automatic scope covers the top level and optional `.workspace/projects.json` registry. The registry accepts `{"projects":[{"path":"app"}]}`. Select an individual project with `--root` for deeper inspection.
 
 <a id="plan"></a>
@@ -186,6 +194,8 @@ $verified | ConvertFrom-Json | Select-Object -ExpandProperty moves
 The preview hashes the source with SHA-256. Verification checks for changes to the source, destination, and supplied references. The example leaves both README files in place.
 
 If every move passes verification, the verified JSON includes `states` for both ends and the reviewed references. Keep this pre-move result for `check --baseline -` and list only the files you actually changed. A plain preview or a failed verification cannot serve as a baseline.
+
+After an authorized move with unchanged file contents, run `$verified | python -I -S -B $cli plan --root . --after - --json`. It checks that each source is gone, destination bytes match and reviewed links still resolve. Include a moving Markdown file in the original `--ref` list to detect links that silently point to a different file. Review changed callers and possible references to old names separately.
 
 </details>
 
@@ -225,7 +235,7 @@ Use forward slashes. A trailing slash denotes a fixed subtree. Other patterns ma
 | Exit | Meaning |
 | --- | --- |
 | `0` | Completed. Review suggestions, skipped paths, and plan conflicts. |
-| `1` | A preflight conflict, a new explicit violation, invalid contract markers, or a missing or outdated block under `contract --check`. |
+| `1` | A preflight conflict, a new explicit violation, a failed `plan --after`, invalid contract markers, or a missing or outdated block under `contract --check`. |
 | `2` | Invalid arguments, policy, or input. |
 | `3` | Incomplete inspection. Review the reported errors. |
 

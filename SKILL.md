@@ -22,7 +22,7 @@ description: Plan repository layouts, persist file placement rules across sessio
 
 ## 存量治理
 
-体检或重构先读[体检与修复](references/audit-and-repair.md)。确认目录职责、依赖和回退。授权后分批迁移、更新引用并验证调用方。复用执行前通过的 `plan --verify - --json`，收尾覆盖移动两端和引用方。对反复错放提出最小规则并验证例外。
+体检或重构先读[体检与修复](references/audit-and-repair.md)。用 `audit --map` 区分目录配置、名称线索和公开文本证据。授权后分批迁移、更新引用并验证调用方。保留执行前通过的 `plan --verify - --json`，纯搬迁后传给 `plan --after -`，收尾检查移动两端和引用方。对反复错放提出最小规则并验证例外。
 
 ## 检查边界
 
