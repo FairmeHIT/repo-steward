@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "deny_root": ["*.log", "probe.py"],
+  "deny_tracked": [".tmp/", ".cache/", "logs/", "*.log", ".env"],
+  "protect": ["archive/", "deploy/source-manifest.json"],
+  "locations": {"tool": "tools", "test": "tests"}
+}

@@ -1,0 +1,6 @@
+interface:
+  display_name: "Repo Steward · 仓库管家"
+  short_description: "设计项目目录，判断新增文件归属，检查迭代变更并安全整理旧仓库"
+  default_prompt: "使用 $repo-steward 只读体检当前项目，按影响列出优先处理的三项和对应路径。"
+policy:
+  allow_implicit_invocation: true

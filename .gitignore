@@ -1,0 +1,16 @@
+/.tmp/
+/.cache/
+/logs/
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db
+/dist/
+/.coverage
+/.pytest_cache/
+/.idea/
+/.vscode/

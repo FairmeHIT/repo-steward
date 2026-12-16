@@ -1,0 +1,752 @@
+"""Read-only repository placement and review tools. Python 3.10+, stdlib."""
+import argparse
+from collections import defaultdict
+import fnmatch
+import hashlib
+import json
+import os
+from pathlib import Path
+import posixpath
+import re
+import stat
+import subprocess
+import sys
+from urllib.parse import unquote
+
+VERSION = "0.1.0"
+POLICY = ".repo-steward.json"
+DEVICES = re.compile(r"(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])", re.I)
+EXCLUDED = {".git", ".hg", ".svn", "node_modules", "vendor", "third_party",
+            "third-party", ".venv", "venv", "__pycache__", ".tox"}
+DATA = {"runs", "reports", "data", "datasets", "dataset", "raw", "raw_data",
+        "models", "checkpoints", "database", "db", "sessions", "annotations",
+        "results", "evidence", "experiments", "artifacts", "outputs", "评测证据"}
+PRIVATE = re.compile(
+    r"(^|[._-])(env|secrets?|private|credentials?|tokens?|passwords?|keys?|"
+    r"auth|local|id_rsa|id_ed25519|id_ecdsa|ssh|aws|netrc|npmrc|pypirc|envrc|"
+    r"apikey|accesskey|clientsecret|serviceaccount|privatekey|passwd|settings|"
+    r"pem|pfx|p12|crt|cer|jks|kube|keystore)([._-]|$)|密钥|凭据|私有")
+LOCATIONS = {
+    "temp": [".tmp"], "log": ["logs"], "cache": [".cache"],
+    "test": ["tests", "test", "__tests__"], "tool": ["tools", "scripts"],
+    "source": ["src", "lib", "app"], "doc": ["docs", "doc"],
+    "asset": ["docs/assets", "docs/images"], "evidence": ["runs", "evidence"],
+    "entry": [""], "summary": [""],
+}
+DESIGNS = {
+    "small": [("main.py", "单入口，名称和语言按实际工具调整")],
+    "software": [("src/", "业务实现"), ("tests/", "已有回归需求时增加")],
+    "monorepo": [("packages/", "独立包各自维护源码、测试和声明")],
+    "agent": [(".agents/skills/", "可复用技能与配套资源")],
+    "research": [("src/", "分析与复现"), ("data/", "原始数据，单独保护")],
+    "eval": [("evals/", "评测定义和执行"), ("runs/", "按运行留存原始证据")],
+    "docs": [("README.md", "阅读入口"), ("docs/", "多篇内容时分主题")],
+    "workspace": [("<project>/", "独立项目，分别确认环境和边界")],
+}
+
+
+def relative(s):
+    if not isinstance(s, str):
+        raise ValueError("需要相对路径")
+    s = s.replace("\\", "/")
+    for part in s.split("/"):
+        if (not part or part.endswith((".", " ")) or re.search(r'[:*?"<>|\x00-\x1f]', part)
+                or DEVICES.fullmatch(part.partition(".")[0].rstrip())):
+            raise ValueError("路径越界或包含不安全的文件名")
+    return s
+
+
+def matches(path, patterns):
+    for pat in patterns:
+        if pat.endswith("/"):
+            if path == pat[:-1] or path.startswith(pat):
+                return pat
+        elif fnmatch.fnmatchcase(path.split("/")[-1] if "/" not in pat else path, pat):
+            return pat
+    return None
+
+
+def unique(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError("JSON 键重复")
+        out[k] = v
+    return out
+
+
+def parse_policy(raw):
+    p = json.loads(raw, object_pairs_hook=unique)
+    if (not isinstance(p, dict) or type(p.get("version")) is not int or p["version"] != 1
+            or p.keys() - {"version", "protect", "deny_root", "deny_tracked", "locations"}):
+        raise ValueError("规则版本或字段无效")
+    for key in ("protect", "deny_root", "deny_tracked"):
+        pats = p.get(key, [])
+        if not isinstance(pats, list):
+            raise ValueError("规则需要路径数组")
+        for pat in pats:
+            if (not isinstance(pat, str) or re.search(r"[\[\]\\?]", pat)
+                    or (key == "deny_root" and "/" in pat)
+                    or (pat.endswith("/") and "*" in pat)):
+                raise ValueError("路径模式无效")
+            relative(pat.removesuffix("/").replace("*", "x"))
+    locations = p.get("locations", {})
+    if not isinstance(locations, dict) or locations.keys() - LOCATIONS.keys() or "summary" in locations:
+        raise ValueError("locations 无效")
+    for location in locations.values():
+        relative(location)
+    return p
+
+
+def linked(path, info, *, check_mount=True):
+    return (stat.S_ISLNK(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or (check_mount and stat.S_ISDIR(info.st_mode) and os.path.ismount(path)))
+
+
+def protection(name):
+    name = name.casefold()
+    if name in EXCLUDED:
+        return "边界或依赖目录"
+    if PRIVATE.search(name):
+        return "敏感路径"
+    if name in DATA or name.endswith((".db", ".sqlite", ".sqlite3", ".pt", ".onnx",
+                                      ".safetensors", ".bin", ".ckpt", ".pth", ".db-wal")):
+        return "持久数据"
+    if name in {"source-manifest.json", "release-manifest.json"}:
+        return "发布清单"
+    return None
+
+
+class Project:
+    def __init__(self, root, no_git=False):
+        self.root = Path(os.path.abspath(root))
+        for parent in [*reversed(self.root.parents), self.root]:
+            info = parent.lstat()
+            # A project can live on a mounted volume. Only traversal below
+            # the explicit root needs a mount check. Still reject linked roots.
+            if not stat.S_ISDIR(info.st_mode) or linked(parent, info, check_mount=False):
+                raise ValueError("根路径含链接或非目录，请核实项目边界")
+        self.policy = {}
+        self.skips = {}
+        self.errors = []
+        self.git = False
+        self.names = {}
+        kind = self.inspect(POLICY)
+        if kind == "file":
+            self.policy = parse_policy(self.read(POLICY))
+        elif kind != "missing":
+            raise ValueError("无法安全读取项目规则")
+        if no_git:
+            return
+        dot = self.root / ".git"
+        try:
+            info = dot.lstat()
+        except FileNotFoundError:
+            return
+        if not stat.S_ISDIR(info.st_mode) or linked(dot, info):
+            self.errors.append("Git 元数据是链接或外部工作树，未查询")
+        else:
+            self.git = True
+
+    def entries(self, parent):
+        if parent not in self.names:
+            names = defaultdict(list)
+            for name in os.listdir(parent):
+                names[name.casefold()].append(name)
+            self.names[parent] = names
+        return self.names[parent]
+
+    def inspect(self, path, *, allow_data=False):
+        """Classify each component without following a link or entering a nested repo."""
+        parts = relative(path).split("/")
+        target = self.root
+        kind = "dir"
+        for i, name in enumerate(parts):
+            prefix = "/".join(parts[:i+1])
+            reason = protection(name)
+            if allow_data and reason == "持久数据":
+                reason = None
+            if matches(prefix.casefold(), [p.casefold() for p in self.policy.get("protect", [])]):
+                reason = "项目保护规则"
+            if reason:
+                self.skips[prefix] = reason
+                return "protected"
+            try:
+                if kind == "file":
+                    self.skips[prefix] = "父路径为文件"
+                    return "blocked"
+                if kind == "missing":
+                    continue
+                names = self.entries(target).get(name.casefold(), [])
+                if names and names != [name]:
+                    self.skips[prefix] = "大小写碰撞"
+                    return "blocked"
+                target = target / name
+                try:
+                    info = target.lstat()
+                except FileNotFoundError:
+                    kind = "missing"
+                    continue
+                if not names:
+                    self.skips[prefix] = "非规范别名或目录已变化"
+                    return "blocked"
+                if linked(target, info):
+                    self.skips[prefix] = "链接、联接或挂载"
+                    return "blocked"
+                if stat.S_ISDIR(info.st_mode):
+                    try:
+                        (target / ".git").lstat()
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        self.skips[prefix] = "嵌套 Git"
+                        return "blocked"
+                    kind = "dir"
+                elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                    kind = "file"
+                else:
+                    self.skips[prefix] = "特殊文件或硬链接"
+                    return "blocked"
+            except OSError:
+                self.errors.append(f"{prefix} 无法检查")
+                return "blocked"
+        return kind
+
+    def read(self, path, *, binary=False):
+        if self.inspect(path) != "file":
+            raise ValueError("文件不可读取")
+        with (self.root / path).open("rb") as f:
+            raw = f.read(1024 * 1024 + 1)
+        if len(raw) > 1024 * 1024 or b"\0" in raw:
+            raise ValueError("超出文本范围")
+        return raw if binary else raw.decode("utf-8-sig")
+
+    def walk(self, shallow):
+        queue = [""]
+        while queue:
+            parent = queue.pop()
+            try:
+                names = sorted(os.listdir(self.root / parent))
+            except OSError:
+                self.errors.append(f"{parent or '.'} 无法列出")
+                continue
+            for name in names:
+                path = posixpath.join(parent, name)
+                if "\\" in name:
+                    self.errors.append(f"{parent} 含非便携路径")
+                    continue
+                try:
+                    kind = self.inspect(path)
+                except ValueError:
+                    self.errors.append(f"{path} 非便携路径")
+                    continue
+                if kind == "dir" and not shallow:
+                    queue.append(path)
+                yield path, kind
+
+    def run_git(self, *args):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        # Never let a malformed repository fall back to a parent backup checkout.
+        env.update(GIT_DIR=str(self.root / ".git"), GIT_WORK_TREE=str(self.root))
+        env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0")
+        # check-ignore rejects --literal-pathspecs. Only fixed directory names
+        # are passed to it. Exit 1 means that none matched.
+        ignore = args[0] == "check-ignore"
+        options = [] if ignore else ["--literal-pathspecs"]
+        proc = subprocess.run(
+            ["git", *options, "-c", "core.fsmonitor=false",
+             "-c", "core.untrackedCache=false", *args],
+            cwd=self.root, env=env, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=20)
+        if ignore and proc.returncode in (0, 1):
+            return proc.stdout.decode("ascii").splitlines()
+        proc.check_returncode()
+        return [os.fsdecode(p) for p in proc.stdout.split(b"\0") if p]
+
+    def versions(self, states, audit=False):
+        if not self.git:
+            return
+        paths = [p for p, s in states.items() if s["kind"] in ("file", "missing", "protected")]
+        try:
+            if audit:
+                for p in self.run_git("ls-files", "-z"):
+                    if p in states:
+                        states[p]["tracked"] = True
+                for state in states.values():
+                    state.setdefault("tracked", False)
+                outputs = [p + "/" for p in ("dist", "release", "build", "out")
+                           if states.get(p, {}).get("kind") == "dir"]
+                if outputs:
+                    ignored = tuple(self.run_git("check-ignore", "--no-index", "--", *outputs))
+                    for path, state in states.items():
+                        if not state["tracked"] and path.startswith(ignored):
+                            state["ignored_output"] = True
+                return
+            for i in range(0, len(paths), 40):
+                batch = paths[i:i+40]
+                tracked = set(self.run_git("ls-files", "-z", "--", *batch))
+                safe = [p for p in batch if states[p]["kind"] != "protected"]
+                changes = self.run_git("status", "--porcelain=v1", "-z", "--no-renames",
+                                       "--ignore-submodules=all", "--ignored", "-uall", "--", *safe) if safe else []
+                codes = {row[3:]: row[:2] for row in changes}
+                for p in batch:
+                    states[p]["tracked"] = p in tracked
+                    if p in safe:
+                        states[p]["git"] = codes.get(p, "  ")
+        except (OSError, subprocess.SubprocessError):
+            self.errors.append("Git 状态不可用，跟踪策略待核实")
+
+
+def design(project, kind):
+    top = set(os.listdir(project.root))
+    if kind == "auto":
+        signatures = [
+            ("workspace", {".workspace"}), ("monorepo", {"packages", "pnpm-workspace.yaml"}),
+            ("eval", {"evals", "benchmarks"}), ("research", {"notebooks", "paper"}),
+            ("agent", {"SKILL.md", ".agents", "skills"}), ("software", {"src", "package.json", "pyproject.toml"}),
+            ("docs", {"docs"}),
+        ]
+        kind = next((k for k, markers in signatures if top & markers), "small")
+    tree = {}
+    for name, purpose in DESIGNS[kind]:
+        if kind == "agent" and "SKILL.md" in top:
+            name, purpose = "SKILL.md", "复用根目录技能入口，按需维护配套资源"
+        for role, options in LOCATIONS.items():
+            if name.rstrip("/") in options and role in ("source", "test", "doc"):
+                name = directory(project, "", role) + "/"
+        if kind == "small":
+            name = next((n for n in sorted(top) if n.endswith((".py", ".js", ".ps1", ".sh"))), name)
+        tree[name] = purpose
+    return {"type": kind, "tree": tree, "note": "仅预览，复用已有入口，按实际交付物增设目录"}
+
+
+def directory(project, module, role):
+    override = project.policy.get("locations", {}).get(role)
+    if override:
+        return relative(override)
+    choices = LOCATIONS[role]
+    for name in choices:
+        if name and project.inspect(posixpath.join(module, name), allow_data=role == "evidence") == "dir":
+            return name
+    return choices[0]
+
+
+def place(project, args):
+    role = args.purpose
+    if role == "summary":
+        return {"action": "直接回复，长期结论更新已有文档"}
+    name = relative(args.name)
+    if "/" in name:
+        raise ValueError("name 仅允许文件名")
+    module = relative(args.module) if args.module else ""
+    if module and project.inspect(module) not in ("dir", "missing"):
+        return {"action": "暂停，核查模块路径与边界", "path": module, "kind": "blocked"}
+    folder = directory(project, module, role)
+    base = posixpath.join(module, folder) if folder else module
+    if role in ("temp", "evidence"):
+        if not args.task or "/" in relative(args.task):
+            raise ValueError("临时文件或证据需要单段 --task 标识")
+        base = posixpath.join(base, args.task)
+    path = posixpath.join(base, name)
+    kind = project.inspect(path, allow_data=role == "evidence")
+    extra = {}
+    if role in ("doc", "tool", "source", "test", "asset"):
+        candidates = dict.fromkeys(posixpath.join(module, d, name)
+                                   for d in [folder, "", *LOCATIONS[role]])
+        existing = [p for p in candidates if project.inspect(p) == "file"]
+        if role in project.policy.get("locations", {}):
+            extra["configured_path"] = path
+        if len(existing) > 1:
+            return {"kind": "ambiguous", "existing": existing, "purpose": role,
+                    "action": "存在多个同名文件，先核实调用方和维护入口", **extra}
+        if existing and kind in ("missing", "file"):
+            path, kind = existing[0], "file"
+    action = {"missing": "候选新建", "file": "核实是否原位复用，禁止覆盖"}.get(kind, "暂停，核查边界或冲突")
+    if role == "evidence" and kind in ("file", "missing"):
+        action = "保护证据，核对运行编号与项目约定，禁止覆盖"
+    if extra.get("configured_path", path) != path:
+        action = "同名文件与配置目录不同，先核实复用，禁止直接新建或覆盖"
+    if "/" not in path and matches(path, project.policy.get("deny_root", [])):
+        action = "与项目根规则冲突，暂停并核查入口约束"
+    return {"path": path, "action": action, "kind": kind, "purpose": role, **extra,
+            "git_policy": "待核实，禁止自动入库" if kind in ("protected", "blocked", "dir") else
+                          "本地" if role in ("temp", "cache", "log") else
+                          "按证据保留策略" if role == "evidence" else "建议版本管理"}
+
+
+def references(project, refs, hashes=None):
+    result = {}
+    for path in refs:
+        try:
+            raw = project.read(path, binary=True)
+            result[path] = raw.decode("utf-8-sig")
+            if hashes is not None:
+                hashes[path] = hashlib.sha256(raw).hexdigest()
+        except (OSError, ValueError):
+            project.errors.append(f"{path} 引用检查未覆盖")
+    return result
+
+
+MD_LINK = re.compile(r"!?\[[^\]\n]*\]\(([^)\s]+)\)")
+
+
+def link_target(document, link):
+    dest = unquote(re.split(r"[?#]", link)[0]).replace("\\", "/")
+    if not dest or dest.startswith("/") or ":" in dest:
+        return None
+    return posixpath.normpath(posixpath.join(posixpath.dirname(document), dest))
+
+
+def callers(path, texts):
+    name = posixpath.basename(path)
+    stem, ext = posixpath.splitext(name)
+    imported = re.compile(r"\b(?:from|import|require)\b[^\n]*\b" + re.escape(stem) + r"\b")
+    result = []
+    for p, text in texts.items():
+        if p == path:
+            continue
+        if p.lower().endswith(".md"):
+            if any(link_target(p, link) == path for link in MD_LINK.findall(text)):
+                result.append(p)
+                continue
+            # The displayed label may still contain the old basename after a move.
+            text = MD_LINK.sub("", text)
+        if name in text or (ext in (".py", ".ts", ".js") and imported.search(text)):
+            result.append(p)
+    return sorted(result)
+
+
+def broken_links(project, texts, scope=None):
+    for path, content in texts.items():
+        if not path.lower().endswith(".md"):
+            continue
+        for link in MD_LINK.findall(content):
+            target = link_target(path, link)
+            if target in (None, "."):
+                continue
+            if scope is not None and path not in scope and target not in scope:
+                continue
+            try:
+                if project.inspect(target) == "missing":
+                    yield path, target
+            except ValueError:
+                project.skips[path] = "含越界或复杂链接，需人工核实"
+
+
+def tracking_risk(path):
+    # Classify names only. These exceptions never grant content access.
+    parts = path.casefold().split("/")
+    name = parts[-1]
+    if any(PRIVATE.search(p) or p in ("logs", ".tmp", ".cache") for p in parts[:-1]):
+        return True
+    if re.fullmatch(r"(?:[\w-]+\.)?\.?env\.(example|sample|template)", name):
+        return False
+    if re.fullmatch(r"settings\.(example|sample|template)\.(json|toml|ya?ml)", name):
+        return False
+    if re.search(r"\.(css|scss|tsx?|jsx?)$", name):
+        name = re.sub(r"(^|[._-])settings(?=[._-])", r"\1", name)
+    if re.search(r"\.(test|spec)\.[cm]?[jt]sx?$", name):
+        name = re.sub(r"(^|[._-])(keys|settings)(?=[._-])", r"\1", name)
+    return bool(PRIVATE.search(name) or name.endswith(".log"))
+
+
+def findings(project, states, before, texts, audit):
+    items = []
+
+    def add(path, rule, impact, advice, *, explicit=False, new=False):
+        items.append(dict(path=path, rule=rule, impact=impact, advice=advice,
+                          source=POLICY if explicit else "启发式",
+                          level="明确违规" if explicit else "建议整理",
+                          origin="存量体检" if audit else states.get(path, {}).get("origin", "未知"),
+                          block=explicit and new and not audit))
+
+    by_name = defaultdict(list)
+    for path, now in states.items():
+        old = before.get(path, {})
+        kind = now["kind"]
+        new = old.get("kind") == "missing" and not old.get("tracked") and old.get("git", "  ") == "  "
+        if not audit:
+            now["origin"] = ("新增" if new and kind == "file" else
+                             "已有" if old.get("kind") == "file" else "未知")
+        if now.get("tracked"):
+            pat = matches(path, project.policy.get("deny_tracked", []))
+            if pat:
+                add(path, "deny_tracked " + pat, "本地文件进入索引", "复核提交范围和忽略规则",
+                    explicit=True, new=old.get("tracked") is False and not old.get("git", "").startswith("D"))
+            elif tracking_risk(path):
+                add(path, "跟踪风险", "可能提交本地或私有文件", "核实版本管理策略")
+        if kind == "missing" and old.get("kind") == "file":
+            for caller in callers(path, texts):
+                add(path, "旧址引用", f"{caller} 可能仍使用旧址", "核实使用方并更新引用")
+        if kind != "file":
+            continue
+        name = posixpath.basename(path)
+        if not now.get("ignored_output"):
+            by_name[name.casefold()].append(path)
+        if "/" not in path:
+            pat = matches(path, project.policy.get("deny_root", []))
+            if pat:
+                add(path, "deny_root " + pat, "违反根目录约定", "按用途移入所属目录",
+                    explicit=True, new=new)
+            elif re.search(r"^\.?(debug|test\d*|tmp|temp|probe|screenshot)([._-]|$)|总结|\.log$", name, re.I):
+                refs = callers(path, texts)
+                if refs:
+                    now["referenced_by"] = refs
+                else:
+                    add(path, "根目录散落候选", "可能混淆入口和过程文件", "先查入口，临时用途可选 .tmp/<任务>/")
+        if re.search(r"([_-](final|copy|v\d+)|最终版|副本)(?=\.[^.]+$|$)", name, re.I):
+            add(path, "版本副本候选", "维护入口不清", "与权威版本及发布记录比对")
+        if path.startswith(("src/", "lib/")) and name.endswith((".log", ".tmp")):
+            add(path, "目录职责", "运行文件混入源码", "核实证据属性，再考虑 logs/ 或 .tmp/")
+    for name, paths in by_name.items():
+        if len(paths) > 1 and name not in {"index.js", "__init__.py", "readme.md", "package.json", "skill.md"}:
+            add(paths[0], "同名候选", "其他位置 " + ", ".join(paths[1:]), "按模块核对职责，勿直接合并")
+    for path, target in broken_links(project, texts, None if audit else states):
+        add(path, "相对链接", f"目标 {target} 不存在", "核实生成步骤或修正链接")
+    return sorted(items, key=lambda item: (not item["block"], item["source"] != POLICY,
+                                           item["rule"] not in ("跟踪风险", "相对链接", "旧址引用"), item["path"]))
+
+
+def review(project, args, previous):
+    audit = args.command == "audit"
+    shallow = audit and (args.scope == "workspace" or
+                         (args.scope == "auto" and ".workspace" in project.entries(project.root)))
+    result = {}
+    if audit:
+        result["scope"] = "workspace" if shallow else "project"
+        states = {p: {"kind": k} for p, k in project.walk(shallow)}
+        if shallow:
+            result["boundaries"] = [p for p, s in states.items() if s["kind"] == "dir"]
+            registry = ".workspace/projects.json"
+            if project.inspect(registry) == "file":
+                try:
+                    entries = json.loads(project.read(registry))["projects"]
+                    result["registered"] = [relative(item["path"]) for item in entries]
+                except (OSError, KeyError, TypeError, ValueError):
+                    project.errors.append("项目登记不可解析")
+            if any("/" in ref for ref in args.ref):
+                raise ValueError("工作空间仅允许顶层引用文件")
+    else:
+        states = {p: {"kind": project.inspect(p)} for p in args.path}
+    if not shallow:
+        project.versions(states, audit)
+    if args.command == "snapshot":
+        return {"states": states}
+    before = previous.get("states", {})
+    if (previous and not before) or not isinstance(before, dict) or any(
+            not isinstance(v, dict) or v.get("kind") not in ("file", "dir", "missing", "blocked", "protected")
+            or not isinstance(v.get("git", ""), str) for v in before.values()):
+        raise ValueError("无效快照")
+    texts = references(project, args.ref)
+    items = findings(project, states, before, texts, audit)
+    groups = defaultdict(list)
+    for item in items:
+        groups[item["rule"]].append(item["path"])
+    result.update(inspected=len(states), findings=items, top=list(groups)[:3],
+                  groups=dict(groups), references=list(texts))
+    result["referenced_root"] = {p: s["referenced_by"] for p, s in states.items() if "referenced_by" in s}
+    result["ignored_outputs"] = sum(1 for s in states.values()
+                                    if s.get("ignored_output") and s["kind"] == "file")
+    if not audit:
+        result["states"] = states
+        result["baseline"] = bool(previous)
+        result["unknown"] = [p for p, s in states.items() if s["origin"] == "未知"]
+        result["outside_task"] = sorted(before.keys() - states.keys())
+    return result
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(131072), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def plan(project, args, previous):
+    if args.verify:
+        if args.move or args.ref or not isinstance(previous.get("references"), dict):
+            raise ValueError("复查使用原计划的路径与引用")
+        old = previous.get("moves")
+        if not isinstance(old, list) or not old or not all(isinstance(m, dict) for m in old):
+            raise ValueError("计划不完整")
+        pairs = [(relative(m["from"]), relative(m["to"])) for m in old]
+        args.ref = [relative(r) for r in previous["references"]]
+    else:
+        if not args.move:
+            raise ValueError("需提供 --move FROM TO 或 --verify -")
+        pairs = [(relative(a), relative(b)) for a, b in args.move]
+    hashes = {}
+    texts = references(project, args.ref, hashes)
+    paths = [p.casefold() for pair in pairs for p in pair]
+    states = {p: {"kind": project.inspect(p)} for pair in pairs for p in pair}
+    project.versions(states)
+    moves = []
+    for i, (src, dst) in enumerate(pairs):
+        src_state, dst_state = states[src], states[dst]
+        reasons = []
+        refs = callers(src, texts)
+        row = {"from": src, "to": dst, "callers": refs,
+               "reason": old[i]["reason"] if args.verify else args.reason,
+               "git": [src_state.get("git"), dst_state.get("git")],
+               "rollback": f"核对归属与执行后哈希，确认 {src} 空闲后逆移并还原本批引用",
+               "verify": "核对 SHA-256、链接、导入及构建入口",
+               "risk": "发布锁、动态加载、外部消费者及未列引用待核实"}
+        if any(paths.count(p) > 1 or any(q.startswith(p + "/") or p.startswith(q + "/") for q in paths)
+               for p in (src.casefold(), dst.casefold())):
+            reasons.append("批次路径重叠或大小写冲突")
+        if any(posixpath.basename(p).casefold() in {POLICY, "agents.md"} for p in (src, dst)):
+            reasons.append("治理文件需专门审查")
+        if src_state["kind"] == "file":
+            row["sha256"] = digest(project.root / src)
+        else:
+            reasons.append("源缺失、受保护或非普通文件")
+        if dst_state["kind"] != "missing" or dst_state.get("tracked") or dst_state.get("git", "  ") != "  ":
+            reasons.append("目标冲突或不可用")
+        if src_state.get("git", "  ") not in ("  ", "??"):
+            reasons.append("源有工作区或索引状态，先核实归属")
+        if "/" not in dst and matches(dst, project.policy.get("deny_root", [])):
+            reasons.append("目标违反根目录规则")
+        if src_state.get("tracked") and matches(dst, project.policy.get("deny_tracked", [])):
+            reasons.append("目标禁止跟踪，需单独核实版本策略")
+        if args.verify:
+            prior = old[i]
+            if prior.get("conflicts") or not prior.get("sha256"):
+                reasons.append("原计划不可执行")
+            elif src_state["kind"] == "missing" and dst_state["kind"] == "file":
+                if digest(project.root / dst) == prior["sha256"]:
+                    row.update(status="已在目标，核实归属和引用，不重复迁移", conflicts=[])
+                    moves.append(row)
+                    continue
+            elif row.get("sha256") != prior["sha256"] or row["git"] != prior["git"]:
+                reasons.append("源或 Git 状态变化")
+            if hashes != previous["references"] or refs != prior["callers"]:
+                reasons.append("引用文件变化")
+        if project.errors:
+            reasons.append("检查不完整")
+        row.update(status="暂停" if reasons else "待人工核准", conflicts=reasons)
+        moves.append(row)
+    return {"moves": moves, "references": hashes,
+            "pending": sum(m["status"] == "待人工核准" for m in moves)}
+
+
+class ArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        if "--json" in sys.argv[1:]:
+            print(json.dumps({"exit_code": 2, "errors": [message]}, ensure_ascii=False))
+            self.exit(2)
+        super().error(message)
+
+
+def parser():
+    cli = ArgumentParser(description="Repo Steward · 只读仓库检查 / read-only repository checks")
+    cli.add_argument("--version", action="version", version=f"repo-steward {VERSION}")
+    sub = cli.add_subparsers(dest="command", required=True)
+    for name, label in [("design", "最小设计"), ("place", "写前选址"), ("snapshot", "写前状态"),
+                        ("check", "任务收尾"), ("audit", "结构体检"), ("plan", "迁移预览")]:
+        p = sub.add_parser(name, help=label)
+        p.add_argument("--root", required=True, help="项目根目录 / project root")
+        p.add_argument("--json", action="store_true", help="输出完整 JSON")
+        p.add_argument("--no-git", action="store_true", help="不调用 Git，跟踪状态未知")
+        if name == "design":
+            p.add_argument("--type", choices=["auto", *DESIGNS], default="auto")
+        if name == "place":
+            p.add_argument("--name", required=True)
+            p.add_argument("--purpose", required=True, choices=LOCATIONS)
+            p.add_argument("--module")
+            p.add_argument("--task")
+        if name in ("snapshot", "check"):
+            p.add_argument("--path", action="append", type=relative, required=True,
+                           help="相对文件路径，可重复 / repeat for each file")
+        if name in ("audit", "check", "plan"):
+            p.add_argument("--ref", action="append", type=relative, default=[], help="公开文本引用方")
+        if name == "check":
+            p.add_argument("--baseline", choices=["-"], help="从标准输入读取 snapshot JSON")
+        if name == "audit":
+            p.add_argument("--scope", choices=["auto", "project", "workspace"], default="auto")
+        if name == "plan":
+            p.add_argument("--move", nargs=2, action="append", metavar=("FROM", "TO"))
+            p.add_argument("--reason", default="按指定映射预览，归属待核实")
+            p.add_argument("--verify", choices=["-"], help="从标准输入读取原计划，复查变化")
+    return cli
+
+
+def execute(args):
+    project = Project(args.root, args.no_git)
+    cmd = args.command
+    previous = {}
+    header = dict(root=str(project.root), policy=project.policy, format=1, git_root=project.git)
+    if getattr(args, "baseline", None) or getattr(args, "verify", None):
+        previous = json.load(sys.stdin, object_pairs_hook=unique)
+        expected = "snapshot" if cmd == "check" else "plan"
+        if (not isinstance(previous, dict) or previous.get("command") != expected
+                or any(previous.get(k) != v for k, v in header.items()) or previous.get("errors") != []):
+            raise ValueError("基线不完整、项目不同或规则变化")
+    if cmd == "place":
+        body = place(project, args)
+    elif cmd == "design":
+        body = design(project, args.type)
+    elif cmd == "plan":
+        body = plan(project, args, previous)
+    else:
+        body = review(project, args, previous)
+    blocked = any(item["block"] for item in body.get("findings", []))
+    code = 3 if project.errors else int(blocked)
+    return dict(**header, command=cmd, **body,
+                skipped=project.skips, errors=project.errors, exit_code=code)
+
+
+def display(out):
+    if "findings" in out:
+        print(f"检查 {out['inspected']} 项，发现 {len(out['findings'])} 条，引用文本 {len(out['references'])} 份")
+        for rule in out["top"]:
+            row = next(f for f in out["findings"] if f["rule"] == rule)
+            paths = out["groups"][rule]
+            print(f"[{row['level']} · {row['source']}] {rule}（{len(paths)}） {'、'.join(paths[:5])}")
+            print(f"  {row['impact']}。{row['advice']}")
+        for item in out["findings"]:
+            if item["block"]:
+                print("阻断", item["path"], item["rule"])
+        for path, refs in out["referenced_root"].items():
+            print("根文件原位核实", path, "可能引用方", "、".join(refs))
+        if out["ignored_outputs"]:
+            print("同名检查排除 Git 忽略的输出目录文件", out["ignored_outputs"], "项")
+        for key in ("boundaries", "registered", "unknown", "outside_task"):
+            if out.get(key):
+                print(key, "、".join(out[key][:10]))
+        if out.get("skipped"):
+            print("保护或跳过", len(out["skipped"]), list(out["skipped"].items())[:5])
+        if out.get("baseline") is False:
+            print("无基线，无法确定是否新增")
+        if out.get("scope") == "workspace":
+            print("工作空间仅检查顶层和登记，不查询 Git")
+        elif not out["git_root"]:
+            print("未使用 Git，跟踪状态未知")
+        for error in out["errors"]:
+            print(error)
+    else:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+
+
+def main():
+    # Pipes on Windows otherwise use the active code page, losing non-ASCII paths.
+    sys.stdin.reconfigure(encoding="utf-8-sig")
+    sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
+    args = parser().parse_args()
+    try:
+        out = execute(args)
+    except (ValueError, KeyError, TypeError, RecursionError) as exc:
+        reason = str(exc) if type(exc) is ValueError else "无效规则、路径或输入"
+        out = {"exit_code": 2, "errors": [reason]}
+    except OSError:
+        out = {"exit_code": 3, "errors": ["无法访问项目或文件，扫描不完整"]}
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False))
+    else:
+        display(out)
+    return out["exit_code"]
+
+
+if __name__ == "__main__":
+    sys.exit(main())

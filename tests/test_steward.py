@@ -1,0 +1,336 @@
+"""Exercise the real CLI against disposable project roots only."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+CLI = ROOT / "scripts/repo_steward.py"
+
+
+class Steward(unittest.TestCase):
+    def setUp(self):
+        scratch = ROOT / ".tmp"
+        scratch.mkdir(exist_ok=True)
+        self.tmp = tempfile.TemporaryDirectory(dir=scratch)
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "project"
+        self.root.mkdir()
+
+    def write(self, path, text="example"):
+        file = self.root / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(text, encoding="utf-8")
+        return file
+
+    def call(self, command, *args, data=None, code=0):
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "-X", "utf8", CLI, command,
+             "--root", self.root, "--json", *args],
+            input=json.dumps(data), encoding="utf-8", capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, code, result.stderr + result.stdout)
+        return json.loads(result.stdout)
+
+    def policy(self):
+        self.write(".repo-steward.json", (ROOT / "assets/policy-template.json").read_text())
+
+    def inventory(self):
+        return {p.relative_to(self.root): (p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
+                for p in self.root.rglob("*")}
+
+    def test_empty(self):
+        self.assertEqual(len(self.call("design")["tree"]), 1)
+        self.assertEqual(self.call("audit")["findings"], [])
+        self.assertEqual(self.inventory(), {})
+
+    def test_standalone_skill_root(self):
+        self.write("SKILL.md")
+        self.write("docs/HANDOFF.md")
+        result = self.call("design")
+        self.assertEqual(result["type"], "agent")
+        self.assertEqual(list(result["tree"]), ["SKILL.md"])
+
+    def test_placement(self):
+        def place(role, *args):
+            return self.call("place", "--name", "probe.py", "--purpose", role, *args)
+        self.assertEqual(place("temp", "--task", "io")["path"], ".tmp/io/probe.py")
+        self.assertEqual(place("tool")["path"], "tools/probe.py")
+        self.write("packages/api/test/mock.js")
+        self.assertEqual(place("test", "--module", "packages/api")["path"], "packages/api/test/probe.py")
+        self.write("scripts/probe.py")
+        self.assertEqual(place("tool")["kind"], "file")
+        self.write("package.json")
+        self.write("pnpm-lock.yaml")
+        self.write("pyproject.toml")
+        self.assertEqual(self.call("audit")["findings"], [])
+        self.assertEqual(self.call("design")["type"], "monorepo")
+
+    def test_baseline(self):
+        self.policy()
+        self.write("old.log")
+        paths = ["--path", "old.log", "--path", "probe.py"]
+        before = self.call("snapshot", *paths, "--path", "parallel.log")
+        self.write("parallel.log")
+        self.write("probe.py")
+        result = self.call("check", *paths, "--baseline", "-", data=before, code=1)
+        self.assertFalse(result["git_root"])
+        self.assertEqual(result["outside_task"], ["parallel.log"])
+        self.assertEqual([f["path"] for f in result["findings"] if f["block"]], ["probe.py"])
+        self.assertEqual(self.call("check", *paths)["unknown"], ["old.log", "probe.py"])
+        before["root"] += "2"
+        self.call("check", *paths, "--baseline", "-", data=before, code=2)
+
+    def test_existing_files_with_project_defaults(self):
+        self.policy()
+        self.write("packages/api/test/test_io.py")
+        suggestion = self.call("place", "--purpose", "test", "--module", "packages/api",
+                               "--name", "test_io.py")
+        self.assertEqual(suggestion["kind"], "file")
+        self.assertEqual(suggestion["path"], "packages/api/test/test_io.py")
+        self.assertEqual(suggestion["configured_path"], "packages/api/tests/test_io.py")
+        self.write("packages/api/tests/test_io.py")
+        ambiguous = self.call("place", "--purpose", "test", "--module", "packages/api",
+                              "--name", "test_io.py")
+        self.assertEqual(ambiguous["kind"], "ambiguous")
+        self.assertEqual(len(ambiguous["existing"]), 2)
+
+    def test_after_moving_same_filename(self):
+        source = self.write("guide.md")
+        self.write("README.md", "[guide.md](guide.md#install)")
+        flags = ("--path", "guide.md", "--path", "docs/guide.md")
+        before = self.call("snapshot", *flags)
+        (self.root / "docs").mkdir()
+        source.rename(self.root / "docs/guide.md")
+        def review():
+            return self.call("check", *flags, "--ref", "README.md", "--baseline", "-", data=before)
+        self.assertIn("旧址引用", review()["groups"])
+        self.write("README.md", "[guide.md](./docs/guide.md#install)")
+        self.assertEqual(review()["findings"], [])
+        self.write("docs/index.md", "[link](../%67uide.md)")
+        result = self.call("check", *flags, "--ref", "docs/index.md", "--baseline", "-", data=before)
+        self.assertIn("旧址引用", result["groups"])
+
+    def test_read_only_reference_does_not_expand_scope(self):
+        self.write("README.md", "[historic](old/topic.md) [guide](guide.md)")
+        self.write("guide.md")
+        self.write("packages/stats/metrics.py")
+        flags = ("--path", "packages/stats/metrics.py", "--ref", "README.md")
+        check = self.call("check", *flags)
+        self.assertEqual(check["inspected"], 1)
+        self.assertEqual(check["findings"], [])
+        self.assertIn("相对链接", self.call("audit", "--ref", "README.md")["groups"])
+
+    def test_bad_policy(self):
+        for invalid in ['{"version":1,"deny_rot":[]}', '{"version":1,"version":1}',
+                        '{"version":1,"locations":{"tool":"../a"}}', "[]", "{"]:
+            self.write(".repo-steward.json", invalid)
+            self.call("audit", code=2)
+
+    def test_boundaries(self):
+        for name in [".env", "runs/001/x.log", "private/config", "models/a", "vendor/app",
+                     "embedded/.git/config", "archive/old", "dataset/a", "secret.key", "db.sqlite"]:
+            self.write(name, "NEVER_OUTPUT")
+        self.policy()
+        report = self.call("audit")
+        self.assertEqual(len(report["skipped"]), 10)
+        self.assertNotIn("NEVER_OUTPUT", str(report))
+        self.call("audit", "--ref", ".env", code=3)
+        for src in ["runs/001/x.log", ".env", "embedded/file", "archive/old"]:
+            self.assertEqual(self.call("plan", "--move", src, "docs/file")["pending"], 0)
+        for path in ["../file", "c:/x", "/abs", r"..\file", "a:stream", "CON", "x./test"]:
+            self.call("plan", "--move", path, "ok", code=2)
+
+    def test_link(self):
+        target = self.root.parent / "outside"
+        target.mkdir()
+        (target / "debug.py").write_text("outside")
+        link = self.root / "alias"
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(target), str(link))
+            self.addCleanup(os.rmdir, link)
+        else:
+            link.symlink_to(target, target_is_directory=True)
+            self.addCleanup(link.unlink)
+        self.assertIn("alias", self.call("audit")["skipped"])
+        self.assertEqual(self.call("plan", "--move", "alias/debug.py", "file")["pending"], 0)
+        self.call("audit", "--root", link, code=2)
+
+    def test_governance_at_any_depth(self):
+        for name in ("api/AGENTS.md", "api/agents.md", "app/.repo-steward.json"):
+            self.write(name)
+            result = self.call("plan", "--move", name, "docs/rules.md")
+            self.assertEqual(result["pending"], 0)
+
+    def test_unicode_pipe(self):
+        self.write("指南.md")
+        cmd = [sys.executable, "-S", "-B", CLI]
+        env = dict(os.environ, PYTHONIOENCODING="ascii")
+        args = ["--root", self.root, "--path", "指南.md", "--json"]
+        raw = subprocess.check_output([*cmd, "snapshot", *args], env=env, timeout=30)
+        result = subprocess.check_output([*cmd, "check", *args, "--baseline", "-"],
+                                         input=raw, env=env, timeout=30)
+        self.assertEqual(json.loads(result)["states"]["指南.md"]["origin"], "已有")
+
+    def test_hardlink_and_protected_destination(self):
+        source = self.write("notes.md")
+        os.link(source, self.root / "copy.md")
+        report = self.call("audit")
+        self.assertIn("copy.md", report["skipped"])
+        self.write("guide.md")
+        self.assertEqual(self.call("plan", "--move", "guide.md", "runs/guide.md")["pending"], 0)
+
+    def test_portable_paths(self):
+        for path in ("con.txt", "LPT1.txt", "COM¹.log", "test/NUL", "foo/../../notes"):
+            self.call("check", "--path", path, code=2)
+
+    def test_workspace(self):
+        self.write("project/src/debug.py")
+        self.write(".workspace/projects.json", '{"projects":[{"path":"project"}]}')
+        report = self.call("audit", "--scope", "workspace")
+        self.assertEqual(report, self.call("audit"))
+        self.assertEqual(report["inspected"], 2)
+        self.assertEqual(report["registered"], ["project"])
+        self.assertIn("project", report["boundaries"])
+
+    def test_rules_and_no_git(self):
+        self.write(".repo-steward.json", json.dumps({
+            "version": 1, "locations": {"tool": "dev/bin"}, "protect": ["Vault/"]}))
+        self.write("vault/notes.md")
+        self.assertIn("vault", self.call("audit")["skipped"])
+        result = self.call("place", "--purpose", "tool", "--name", "x.py")
+        self.assertEqual(result["path"], "dev/bin/x.py")
+        self.write(".git/HEAD")
+        self.call("snapshot", "--path", "x", code=3)
+        self.assertFalse(self.call("snapshot", "--no-git", "--path", "x")["git_root"])
+
+    def test_plan_target_appears(self):
+        self.write("a.md")
+        preview = self.call("plan", "--move", "a.md", "docs/Guide.md")
+        self.write("docs/guide.md")
+        result = self.call("plan", "--verify", "-", data=preview)
+        self.assertEqual(result["pending"], 0)
+        self.assertTrue(result["moves"][0]["conflicts"])
+
+    def test_audit(self):
+        self.write("debug.py")
+        self.write("deploy.ps1", "python debug.py")
+        self.write("docs/设计_v2.md", "[guide](missing.md)")
+        self.write("src/a.log")
+        self.write("lib/a.log")
+        before = self.inventory()
+        args = ("audit", "--ref", "deploy.ps1", "--ref", "docs/设计_v2.md")
+        report = self.call(*args)
+        self.assertEqual(report, self.call(*args))
+        self.assertEqual(before, self.inventory())
+        self.assertEqual(len(report["top"]), 3)
+        self.assertIn("同名候选", report["groups"])
+        self.assertIn("相对链接", report["groups"])
+        self.assertEqual(report["referenced_root"], {"debug.py": ["deploy.ps1"]})
+        self.assertNotIn("根目录散落候选", report["groups"])
+
+    def test_multiple_skill_packages_and_test_names(self):
+        for name in ["audit", "release"]:
+            self.write(f".agents/skills/{name}/SKILL.md")
+        self.write("tests/runtime-copy.test.cjs")
+        self.write(".tmp-inspect.cjs")
+        self.assertEqual(self.call("audit")["groups"], {"根目录散落候选": [".tmp-inspect.cjs"]})
+        self.policy()
+        self.write("probe.py")
+        self.write("main.py", "from probe import probe_all")
+        result = self.call("audit", "--ref", "main.py")
+        self.assertEqual(result["groups"]["deny_root probe.py"], ["probe.py"])
+
+    @unittest.skipUnless(shutil.which("git"), "git unavailable")
+    def test_output_mirrors_and_tracking_risks(self):
+        self.git("init", "-q")
+        self.write(".gitignore", "dist/\n")
+        for path in ["src/entry.js", "dist/entry.js", "dist/kept.js", "src/kept.js",
+                     "tests/renderer-keys.test.cjs", "tests/renderer-settings.spec.ts",
+                     ".env.example", "smtp.env.example", ".env.production", "secret.key"]:
+            self.write(path)
+        self.git("add", "-f", "--", "tests", ".env.example", "smtp.env.example",
+                 ".env.production", "secret.key", "dist/kept.js")
+        for name in ["settings.css", "settings-i18n.ts", "settings.example.json", "settings.local.ts"]:
+            self.write(name)
+            self.git("add", "--", name)
+        report = self.call("audit")
+        self.assertEqual(report["ignored_outputs"], 1)
+        self.assertEqual(set(report["groups"]["跟踪风险"]),
+                         {".env.production", "secret.key", "settings.local.ts"})
+        self.assertEqual(len(report["groups"]["同名候选"]), 1)
+        self.assertTrue(report["groups"]["同名候选"][0].endswith("/kept.js"))
+        self.assertIn(".env.example", report["skipped"])
+        self.assertEqual(len(self.call("audit", "--no-git")["groups"]["同名候选"]), 2)
+
+    def git(self, *args):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        subprocess.run(["git", "-c", "core.hooksPath=NUL" if os.name == "nt" else "core.hooksPath=/dev/null",
+                        *args], cwd=self.root, check=True, env=env, capture_output=True)
+
+    def test_move(self):
+        guide = self.write("old.md")
+        self.write("README.md", "[guide](old.md)")
+        preview = self.call("plan", "--move", "old.md", "new.md", "--ref", "README.md")
+        self.assertEqual(preview["moves"][0]["callers"], ["README.md"])
+        self.assertEqual(preview["pending"], 1)
+        verify = lambda: self.call("plan", "--verify", "-", data=preview)
+        self.assertEqual(verify()["pending"], 1)
+        self.write("old.md", "different")
+        self.assertEqual(verify()["pending"], 0)
+        self.write("old.md")
+        self.write("README.md", "changed")
+        self.assertEqual(verify()["pending"], 0)
+        self.write("README.md", "[guide](old.md)")
+        baseline = self.call("snapshot", "--path", "old.md")
+        guide.rename(self.root / "new.md")
+        self.assertEqual(verify()["pending"], 0)
+        report = self.call("check", "--path", "old.md", "--baseline", "-", "--ref", "README.md", data=baseline)
+        self.assertIn("旧址引用", report["groups"])
+        self.write("README.md", "[guide](new.md)")
+        self.assertEqual(self.call("audit", "--ref", "README.md")["findings"], [])
+        (self.root / "new.md").rename(guide)
+        self.write("README.md", "[guide](old.md)")
+        self.assertEqual(verify()["pending"], 1)
+
+    def test_clashes(self):
+        self.write("a")
+        self.write("b")
+        self.write("docs/Guide.md")
+        for dest in ["a", "docs/guide.md", "docs/Guide.md", "b/c", "Docs/page"]:
+            self.assertEqual(self.call("plan", "--move", "a", dest)["pending"], 0)
+        self.assertEqual(self.call("plan", "--move", "a", "x", "--move", "b", "X")["pending"], 0)
+
+    @unittest.skipUnless(shutil.which("git"), "git unavailable")
+    def test_git(self):
+        self.git("init", "-q")
+        self.policy()
+        self.write(".gitignore", ".tmp/\n")
+        self.write("logs/a.log")
+        self.write("logs/old.log")
+        self.git("add", "--", "logs/old.log")
+        paths = ["logs/a.log", "logs/old.log", "src/x.py", ".tmp/trace", ".env"]
+        flags = [arg for p in paths for arg in ("--path", p)]
+        before = self.call("snapshot", *flags)
+        for p in paths[2:]:
+            self.write(p)
+        self.git("add", "--", "logs/a.log", ".env")
+        self.write("logs/a.log", "modified again")
+        self.write("unrelated.log")
+        inventory = self.inventory()
+        report = self.call("check", *flags, "--baseline", "-", data=before, code=1)
+        self.assertEqual(report["states"]["logs/a.log"]["git"], "AM")
+        self.assertEqual(report["states"][".tmp/trace"]["git"], "!!")
+        self.assertEqual(report["states"]["src/x.py"]["git"], "??")
+        self.assertNotIn("unrelated.log", str(report))
+        self.assertEqual({f["path"] for f in report["findings"] if f["block"]}, {"logs/a.log", ".env"})
+        self.assertIn(".env", self.call("audit")["groups"]["deny_tracked .env"])
+        self.assertEqual(self.inventory(), inventory)
+
+
+if __name__ == "__main__":
+    unittest.main()
