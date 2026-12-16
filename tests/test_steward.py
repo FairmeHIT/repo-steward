@@ -43,9 +43,71 @@ class Steward(unittest.TestCase):
                 for p in self.root.rglob("*")}
 
     def test_empty(self):
-        self.assertEqual(len(self.call("design")["tree"]), 1)
+        self.assertEqual(list(self.call("design")["tree"]), ["<entry>"])
         self.assertEqual(self.call("audit")["findings"], [])
         self.assertEqual(self.inventory(), {})
+
+    def test_generalization_design_uses_local_evidence(self):
+        self.write("docs/guide.md")
+        self.write("lib/parse.py")
+        self.write("test/test_parse.py")
+        report = self.call("design")
+        self.assertEqual(report["type"], "software")
+        self.assertEqual(set(report["tree"]), {"lib/", "test/"})
+        self.assertEqual({s["type"] for s in report["signals"]}, {"software", "docs"})
+        self.assertEqual(self.call("design", "--type", "docs")["type"], "docs")
+
+    def test_generalization_alternatives_respect_policy_and_module(self):
+        self.write("modules/core/app/view.ts")
+        self.write("modules/core/lib/parse.ts")
+        self.write("src/main.ts")
+        args = ("place", "--purpose", "source", "--module", "modules/core",
+                "--name", "extra.ts", "--snapshot")
+        result = self.call(*args)
+        self.assertEqual(result["kind"], "ambiguous")
+        self.assertEqual(set(result["candidates"]), {"modules/core/app/extra.ts", "modules/core/lib/extra.ts"})
+        self.assertNotIn("states", result)
+        self.write(".repo-steward.json", '{"version":1,"only_in":{"extra.ts":["modules/core/lib/"]}}')
+        self.assertEqual(self.call(*args)["path"], "modules/core/lib/extra.ts")
+        self.write(".repo-steward.json", '{"version":1,"locations":{"source":"app"}}')
+        self.assertEqual(self.call(*args)["path"], "modules/core/app/extra.ts")
+
+    def test_generalization_detects_parallel_ownership(self):
+        self.write("app/screen.ts")
+        self.write("lib/parse.ts")
+        self.write("package.json", "{}")
+        layout = self.call("design")
+        self.assertEqual(set(layout["alternatives"]["source"]), {"app", "lib"})
+        self.assertNotIn("lib/", layout["tree"])
+        reuse = self.call("place", "--purpose", "source", "--name", "screen.ts")
+        self.assertEqual(reuse["path"], "app/screen.ts")
+
+    def test_generalization_uses_only_real_markers(self):
+        self.write("src")
+        self.write("docs/index.md")
+        self.write("Cargo.toml/note.txt")
+        self.assertEqual(self.call("design")["type"], "docs")
+        self.write("go.mod")
+        self.assertEqual(self.call("design")["type"], "software")
+
+    def test_generalization_no_guessed_script_or_runtime(self):
+        self.write("alpha.py")
+        self.write("beta.py")
+        self.write("private.py")
+        design = self.call("design")
+        self.assertEqual(design["alternatives"]["entry"], ["alpha.py", "beta.py"])
+        self.assertEqual(list(design["tree"]), ["<entry>"])
+        self.write("script/pack.sh")
+        self.assertEqual(self.call("place", "--purpose", "tool", "--name", "lint.sh")["path"], "script/lint.sh")
+
+    def test_generalization_probes_require_evidence(self):
+        self.write("src/main.py")
+        self.write("probes/p.py")
+        self.assertEqual(self.call("design")["type"], "software")
+        self.write("evidence/latest/record.json")
+        result = self.call("design")
+        self.assertEqual(result["type"], "eval")
+        self.assertEqual(set(result["tree"]), {"probes/", "evidence/"})
 
     def test_standalone_skill_root(self):
         self.write("SKILL.md")

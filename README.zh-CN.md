@@ -55,6 +55,8 @@
 
 > 使用 Repo Steward，核对现有入口和同类目录，起草一份简短的文件管理契约。沿用项目惯例，先预览，不改文件。
 
+日常开发可以直接说“给这个包补一个边界测试，沿用已有测试习惯，临时输出留在本地”。普通原位小改看差异和相关测试即可，无需全仓扫描或例行写报告。
+
 希望下次任务继续遵守时，把认可的规则合并到智能体原本就会读取的项目指令里，同一条规则只维护一处。不支持自动发现技能的客户端也可以显式读取技能文件或直接运行 CLI。
 
 ### 接入示例 · Codex
@@ -118,7 +120,7 @@ python3 -I -S -B scripts/repo_steward.py contract --root . --entry AGENTS.md --l
 
 > $repo-steward 给 API 包补一个超时回归测试，沿用包里已有的测试目录。
 
-用 `--module packages/api` 限定所属模块。如果 `place` 返回 `ambiguous`，先比较 `existing` 中列出的同名文件，确认是否需要新建。[选址示例 →](references/file-placement.md)
+用 `--module packages/api` 限定所属模块。若 `place` 返回 `ambiguous`，结合调用方和包内惯例核对 `existing` 的同名文件或 `candidates` 的候选路径。例如，根级集成测试和包内单测可以并存。用 `design --root . --json` 查看 `signals` 中的布局线索和 `alternatives` 中的待确认选项。[选址示例 →](references/file-placement.md)
 
 普通原位编辑只需看差异和相关测试。已有明确先例的低风险新增，先核实目标空闲，收尾核对实际写入路径。需要执行明确规则、迁移文件、涉及多人共享或敏感内容时保留完整检查。
 

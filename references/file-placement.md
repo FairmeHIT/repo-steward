@@ -9,7 +9,7 @@
 | summary | 简短说明直接回复，长期决策更新现有设计或 ADR |
 | handoff | 项目根 HANDOFF.md，复用已有交接，handoff 和 summary 可省略 --name |
 | temp | 一次性 probe.py 或 response.png，传 --task timeout，放 .tmp/timeout/ |
-| tool | 复用诊断程序先查 tools/、scripts/ |
+| tool | 复用诊断程序先查 tools/、scripts/、script/ |
 | test | 回归用例先查 tests/、test/、__tests__/ 或框架约定的就近测试 |
 | source | 沿包结构、导入别名和已有源码目录 |
 | entry | 现有入口、配置或锁文件留在框架要求的位置 |
@@ -18,3 +18,5 @@
 | evidence | 明确 --task RUN_ID 与项目保留约定后使用 runs/ 下独立目录 |
 
 脚本只给候选。若已知根级 debug.py 被部署使用，保留并查调用方。文件已有用途时不要用新任务覆盖它。调试工具转长期使用前查重复、补调用说明、复核测试与版本管理。
+
+例如，顶层 tests/ 只放集成测试时，Go 单测应跟随包内已有测试。双语站点的源页和发布副本可能同名，先查发布规则。若 `place` 返回 ambiguous，先比较 existing 的同名文件或 candidates 的候选路径。确认归属前不按列表顺序选第一项。自定义目录不在候选集时，直接对真实路径用 `snapshot --new`。

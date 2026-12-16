@@ -55,6 +55,8 @@ Ask your agent to read [SKILL.md](SKILL.md) from a trusted checkout. Give it the
 
 > Use Repo Steward to review this project's entry points and propose a short file placement contract. Reuse existing conventions. Show me the draft before changing files.
 
+For everyday work, try “Add a boundary test for this package. Follow the existing tests and keep temporary output local.” Routine edits can rely on the diff and relevant tests. No full scan or report is required.
+
 For future sessions, merge the approved rules into the instructions your agent already reads. Keep a single authoritative copy. Agents without skill discovery can use the file path or the CLI directly.
 
 ### Example installation for Codex
@@ -118,7 +120,7 @@ The check compares one marked block and a fingerprint of the parsed policy. If t
 
 > $repo-steward Add a timeout regression test to the API package. Follow the package's existing test layout.
 
-Use `--module packages/api` to scope the search. If `place` returns `ambiguous`, compare the files in `existing` before creating another copy. [Placement examples →](references/file-placement.md)
+Use `--module packages/api` to scope the search. If `place` returns `ambiguous`, compare `existing` files or `candidates` against the callers and package conventions. For example, a top-level integration suite can coexist with unit tests beside the code. Use `design --root . --json` to inspect the layout clues in `signals` and unresolved choices in `alternatives`. [Placement examples →](references/file-placement.md)
 
 For a routine edit with no path changes, inspect the diff and run relevant tests. For a low-risk addition that follows a clear local convention, check the target is free and confirm the actual paths afterward. Keep the full checks for explicit policy enforcement, moves, shared ownership or sensitive files.
 

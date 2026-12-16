@@ -14,7 +14,7 @@ import subprocess
 import sys
 from urllib.parse import unquote
 
-VERSION = "0.9.0"
+VERSION = "0.9.1"
 POLICY = ".repo-steward.json"
 OUTPUT_DIRS = ("dist", "release", "build", "out", ".tmp", ".cache", "logs")
 DEVICES = re.compile(r"(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])", re.I)
@@ -30,13 +30,13 @@ PRIVATE = re.compile(
     r"pem|pfx|p12|crt|cer|jks|kube|keystore)([._-]|$)|密钥|凭据|私有")
 LOCATIONS = {
     "temp": [".tmp"], "log": ["logs"], "cache": [".cache"],
-    "test": ["tests", "test", "__tests__"], "tool": ["tools", "scripts"],
+    "test": ["tests", "test", "__tests__"], "tool": ["tools", "scripts", "script"],
     "source": ["src", "lib", "app"], "doc": ["docs", "doc"],
     "asset": ["docs/assets", "docs/images"], "evidence": ["runs", "evidence"],
     "entry": [""], "summary": [""], "handoff": [""],
 }
 DESIGNS = {
-    "small": [("main.py", "单入口，名称和语言按实际工具调整")],
+    "small": [("<entry>", "按实际语言、框架和调用方确认入口")],
     "software": [("src/", "业务实现"), ("tests/", "已有回归需求时增加")],
     "monorepo": [("packages/", "独立包各自维护源码、测试和声明")],
     "agent": [(".agents/skills/", "可复用技能与配套资源")],
@@ -387,26 +387,64 @@ class Project:
 
 def design(project, kind):
     top = set(os.listdir(project.root))
+    signals = []
     if kind == "auto":
+        manifests = {"package.json", "pyproject.toml", "Cargo.toml", "go.mod", "pom.xml"}
+        files = {p for p in top & (manifests | {"SKILL.md", "pnpm-workspace.yaml"})
+                 if project.inspect(p) == "file"}
+        markers = {".workspace", "packages", "evals", "benchmarks", "probes", "notebooks",
+                   "paper", "skills", "docs", *LOCATIONS["source"], *LOCATIONS["tool"], *LOCATIONS["test"]}
+        dirs = {p for p in top & markers if project.inspect(p) == "dir"}
+        software = (files & manifests) | (dirs & {"src"})
+        tests = dirs.intersection(LOCATIONS["test"])
+        layout = dirs.intersection(LOCATIONS["source"] + LOCATIONS["tool"])
+        if tests and layout:
+            software.update(tests | layout)
+        evaluation = dirs & {"evals", "benchmarks"}
+        if "probes" in dirs:
+            evidence = {p for p in top.intersection(LOCATIONS["evidence"])
+                        if project.inspect(p, allow_data=True) == "dir"}
+            if evidence:
+                evaluation.update(evidence | {"probes"})
         signatures = [
-            ("workspace", {".workspace"}), ("monorepo", {"packages", "pnpm-workspace.yaml"}),
-            ("eval", {"evals", "benchmarks"}), ("research", {"notebooks", "paper"}),
-            ("agent", {"SKILL.md"}), ("software", {"src", "package.json", "pyproject.toml"}),
-            ("agent", {"skills"}),
-            ("docs", {"docs"}),
+            ("workspace", dirs & {".workspace"}),
+            ("monorepo", (dirs & {"packages"}) | (files & {"pnpm-workspace.yaml"})),
+            ("agent", files & {"SKILL.md"}), ("eval", evaluation),
+            ("research", dirs & {"notebooks", "paper"}), ("software", software),
+            ("agent", dirs & {"skills"}), ("docs", dirs & {"docs"}),
         ]
-        kind = next((k for k, markers in signatures if top & markers), "small")
+        signals = [dict(type=k, markers=sorted(hits)) for k, hits in signatures if hits]
+        kind = signals[0]["type"] if signals else "small"
     tree = {}
+    alternatives = {}
     for name, purpose in DESIGNS[kind]:
-        if kind == "agent" and "SKILL.md" in top:
+        if kind == "agent" and "SKILL.md" in top and project.inspect("SKILL.md") == "file":
             name, purpose = "SKILL.md", "复用根目录技能入口，按需维护配套资源"
+        if kind == "eval" and name == "evals/":
+            name = next((d + "/" for d in ("evals", "benchmarks", "probes")
+                         if d in top and project.inspect(d) == "dir"), name)
+        if kind == "eval" and name == "runs/":
+            name = directory(project, "", "evidence") + "/"
         for role, options in LOCATIONS.items():
             if name.rstrip("/") in options and role in ("source", "test", "doc"):
-                name = directory(project, "", role) + "/"
+                choices = directories(project, "", role)
+                if len(choices) > 1:
+                    alternatives[role] = choices
+                    name = f"<{role}>"
+                    purpose += "，先核实 " + " / ".join(choices) + " 的职责"
+                else:
+                    name = choices[0] + "/"
+                break
         if kind == "small":
-            name = next((n for n in sorted(top) if n.endswith((".py", ".js", ".ps1", ".sh"))), name)
+            scripts = [n for n in sorted(top) if n.endswith((".py", ".js", ".ps1", ".sh"))
+                       and project.inspect(n) == "file"]
+            if len(scripts) == 1:
+                name = scripts[0]
+            elif scripts:
+                alternatives["entry"] = scripts
         tree[name] = purpose
-    return {"type": kind, "tree": tree, "note": "仅预览，复用已有入口，按实际交付物增设目录"}
+    return dict(type=kind, tree=tree, signals=signals, alternatives=alternatives,
+                note="仅预览，复用已有入口，按实际交付物增设目录")
 
 
 def contract(project, layout):
@@ -500,15 +538,18 @@ def inspect_contract(project, args):
     return result
 
 
-def directory(project, module, role):
+def directories(project, module, role):
     override = project.policy.get("locations", {}).get(role)
     if override:
-        return relative(override)
+        return [relative(override)]
     choices = LOCATIONS[role]
-    for name in choices:
-        if name and project.inspect(posixpath.join(module, name), allow_data=role == "evidence") == "dir":
-            return name
-    return choices[0]
+    existing = [name for name in choices if name and
+                project.inspect(posixpath.join(module, name), allow_data=role == "evidence") == "dir"]
+    return existing or choices[:1]
+
+
+def directory(project, module, role):
+    return directories(project, module, role)[0]
 
 
 def place(project, args):
@@ -525,7 +566,8 @@ def place(project, args):
     module = relative(args.module) if args.module else ""
     if module and project.inspect(module) not in ("dir", "missing"):
         return {"action": "暂停，核查模块路径与边界", "path": module, "kind": "blocked"}
-    folder = directory(project, module, role)
+    folders = directories(project, module, role)
+    folder = folders[0]
     base = posixpath.join(module, folder) if folder else module
     if role in ("temp", "evidence"):
         if not args.task or "/" in relative(args.task):
@@ -543,6 +585,14 @@ def place(project, args):
         if len(existing) > 1:
             return {"kind": "ambiguous", "existing": existing, "purpose": role,
                     "action": "存在多个同名文件，先核实调用方和维护入口", **extra}
+        if not existing and len(folders) > 1:
+            options = [posixpath.join(module, d, name) for d in folders]
+            allowed = [p for p in options if not any(misplaced(p, project.policy))]
+            if len(allowed) != 1:
+                return dict(kind="ambiguous", existing=[], candidates=options, purpose=role,
+                            action="同类目录不唯一，核对调用方、项目约定和维护入口")
+            path = allowed[0]
+            kind = project.inspect(path)
         if existing and kind in ("missing", "file"):
             path, kind = existing[0], "file"
     action = {"missing": "候选新建", "file": "核实是否原位复用，禁止覆盖"}.get(kind, "暂停，核查边界或冲突")
