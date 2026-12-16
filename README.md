@@ -37,6 +37,7 @@ If you only need it today, keep it in a task directory. If the team will run it 
 | I want to… | Start with | What I get |
 | --- | --- | --- |
 | 🧭 Lay out a new project | [`design`](#design) | A minimal tree and a reason for each directory |
+| 📌 Keep rules across sessions | [`contract`](#contract) | A short instruction block and an optional CI check |
 | 📂 Find a home for a new file | [`place`](#place) | A suggested path or existing candidates to review |
 | 🔎 Check just my changes | [`snapshot --new` → `check`](#check) | Catch conflicts before writing and review the actual changes afterward |
 | 🗂️ Review an unfamiliar repository | [`audit`](#audit) | Up to three priority groups, with evidence and coverage limits |
@@ -93,6 +94,23 @@ To inspect another repository, use the script's absolute path and set `--root` t
 > $repo-steward Sketch a minimal evaluation project. Separate reusable code from run evidence. Show the layout before creating anything.
 
 Run `design --root . --type eval --contract` to preview a contract. The default `auto` mode uses top-level names as clues. Confirm the actual build, test and release entry points. No files are created. [Project layouts →](references/project-design.md)
+
+<a id="contract"></a>
+### 📌 Keep rules across sessions
+
+> Use the project instructions my agent already reads. Keep existing rules, preview any missing file placement guidance and show how to check it in a fresh session.
+
+For a custom agreement, adapt the design draft above. For a standard block you can verify in CI, use `contract`. Choose an instruction file the client actually loads. Here `AGENTS.md` is an example.
+
+```sh
+python3 -I -S -B scripts/repo_steward.py contract --root . --entry AGENTS.md
+# After reviewing and merging the marked block once
+python3 -I -S -B scripts/repo_steward.py contract --root . --entry AGENTS.md --check
+```
+
+Copy only the lines from the opening marker through the closing marker. Keep project-specific details outside the block. Skip installation if equivalent rules already exist. Use `--lang zh` on both commands for Chinese. The CLI never writes the file.
+
+The check compares one marked block and a fingerprint of the parsed policy. If the policy or template changes, review the new preview and replace only the approved block. Pin the CLI version in CI. This checks text, so also try a new session without naming the skill. Ask for a one-off probe and its log, then check that both land together away from published results.
 
 <a id="place"></a>
 ### 📂 Choose a location
@@ -207,7 +225,7 @@ Use forward slashes. A trailing slash denotes a fixed subtree. Other patterns ma
 | Exit | Meaning |
 | --- | --- |
 | `0` | Completed. Review suggestions, skipped paths, and plan conflicts. |
-| `1` | `snapshot --new` found a conflict, or `check` confirmed a new explicit policy violation. |
+| `1` | A preflight conflict, a new explicit violation, invalid contract markers, or a missing or outdated block under `contract --check`. |
 | `2` | Invalid arguments, policy, or input. |
 | `3` | Incomplete inspection. Review the reported errors. |
 

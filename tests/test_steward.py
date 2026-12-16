@@ -83,6 +83,76 @@ class Steward(unittest.TestCase):
         self.assertEqual(self.call("design", "--contract"), result)
         self.assertEqual(initial, self.inventory())
 
+    def test_instruction_block_roundtrip_and_read_only(self):
+        args = ("contract", "--entry", "AGENTS.md")
+        draft = self.call(*args)
+        self.assertEqual(draft["status"], "missing")
+        self.call(*args, "--check", code=1)
+        self.assertEqual(self.inventory(), {})
+        entry = self.write("AGENTS.md", "Local rules about repo-steward: keep these.")
+        preview = self.call(*args)
+        self.assertEqual(preview["status"], "absent")
+        self.assertEqual(preview["block"], draft["block"])
+        self.assertNotIn("Local rules", json.dumps(preview))
+        block = draft["block"].replace("\n", "\r\n")
+        entry.write_bytes(("\ufeffLocal rules\r\n" + block + "\r\nOther instructions").encode())
+        initial = self.inventory()
+        self.assertEqual(self.call(*args, "--check")["status"], "current")
+        self.assertNotIn("block", self.call(*args))
+        self.assertEqual(self.inventory(), initial)
+
+    def test_instruction_policy_change_and_refresh(self):
+        args = ("contract", "--entry", "guide/team.md", "--lang", "zh")
+        entry = self.write("guide/team.md", self.call(*args)["block"])
+        rule = {"version": 1, "locations": {"temp": "workbench"}}
+        policy = self.write(".repo-steward.json", json.dumps(rule))
+        self.assertEqual(self.call(*args, "--check", code=1)["status"], "drift")
+        block = self.call(*args)["block"]
+        self.assertNotIn("workbench", block)
+        entry.write_bytes(block.encode())
+        policy.write_text(json.dumps(dict(reversed(list(rule.items()))), indent=4))
+        self.assertEqual(self.call(*args, "--check")["status"], "current")
+        rule["locations"]["temp"] = "scratch"
+        policy.write_text(json.dumps(rule))
+        self.assertEqual(self.call(*args, "--check", code=1)["status"], "drift")
+        entry.write_bytes(self.call(*args)["block"].encode())
+        self.assertEqual(self.call(*args, "--check")["status"], "current")
+        policy.unlink()
+        self.call(*args, "--check", code=1)
+
+    def test_instruction_language_and_manual_changes(self):
+        args = ("contract", "--entry", "guide.md")
+        block = self.call(*args)["block"]
+        self.write("guide.md", block)
+        other = self.call(*args, "--lang", "zh")
+        self.assertEqual(other["status"], "drift")
+        self.assertNotEqual(other["block"], block)
+        self.write("guide.md", block.replace(".tmp/", "unused/"))
+        self.assertEqual(self.call(*args, "--check", code=1)["status"], "drift")
+        self.assertEqual(self.call(*args)["block"], block)
+
+    def test_instruction_duplicate_or_broken_markers(self):
+        args = ("contract", "--entry", "GUIDE.md")
+        block = self.call(*args)["block"]
+        lines = block.splitlines()
+        for text in [block + "\n" + block, lines[0], lines[-1], lines[-1] + "\n" + lines[0],
+                     "  " + block, block + " unexpected"]:
+            self.write("GUIDE.md", text)
+            result = self.call(*args, code=1)
+            self.assertEqual(result["status"], "invalid")
+            self.assertNotIn("block", result)
+
+    def test_instruction_unreadable_entry_never_suggests_writing(self):
+        self.policy()
+        self.write("notes.md").write_bytes(b"\xff")
+        self.write("nested/.git/index")
+        for entry in ["notes.md", "nested/guide.md", ".env", "archive/guide.md", "notes.md/child"]:
+            result = self.call("contract", "--entry", entry, "--check", code=3)
+            self.assertEqual(result["status"], "unreadable")
+            self.assertNotIn("block", result)
+        self.call("contract", "--entry", ".repo-steward.json", code=2)
+        self.call("contract", "--entry", "../outside", code=2)
+
     def test_placement_rule_across_lifecycle(self):
         self.write(".repo-steward.json", json.dumps({
             "version": 1, "only_in": {"test_*.py": ["tests/", "packages/api/test"]}}))

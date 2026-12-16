@@ -13,7 +13,7 @@ import subprocess
 import sys
 from urllib.parse import unquote
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 POLICY = ".repo-steward.json"
 DEVICES = re.compile(r"(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])", re.I)
 EXCLUDED = {".git", ".hg", ".svn", "node_modules", "vendor", "third_party",
@@ -380,6 +380,70 @@ def contract(project, layout):
     if project.policy:
         lines.append(f"遵守 {POLICY} 中的现行规则。")
     return lines
+
+
+BLOCK_START = "<!-- repo-steward:begin -->"
+BLOCK_END = "<!-- repo-steward:end -->"
+
+
+def instruction_block(policy, lang):
+    # Keep untrusted project names and policy values out of agent instructions.
+    if lang == "zh":
+        lines = [
+            "### 文件归属",
+            "新建或移动文件前，先查所属模块、调用方和已有维护入口。测试沿用本包布局。",
+            "一次性脚本和随附日志放在同一任务临时目录，默认用 `.tmp/<task>/`。保留正式运行证据。",
+            "归属不清或跨模块迁移时，如有 Repo Steward 可用它核对路径。收尾只核对本次改动和受影响的引用。",
+        ]
+        rule = "先读项目根的 `.repo-steward.json`。按其路径、保护和跟踪规则执行，临时目录优先采用 `locations.temp`。"
+    else:
+        lines = [
+            "### File placement",
+            "Before adding or moving files, check the owning module, callers and existing files. Follow the package's test layout.",
+            "Keep one-off scripts and their logs together under a task directory, defaulting to `.tmp/<task>/`. Preserve run evidence.",
+            "For unclear ownership or cross-module moves, use Repo Steward if available. Review only your changes and affected references.",
+        ]
+        rule = ("Read `.repo-steward.json` at the project root first. Respect its placement, protection and tracking rules. "
+                "Use `locations.temp` for the temporary directory when configured.")
+    if policy:
+        canonical = json.dumps(policy, sort_keys=True, separators=(",", ":")).encode()
+        lines.insert(1, rule)
+        lines.append(f"<!-- policy-sha256 {hashlib.sha256(canonical).hexdigest()} -->")
+    return "\n".join([BLOCK_START, *lines, BLOCK_END])
+
+
+def inspect_contract(project, args):
+    """Compare one opt-in instruction block without echoing the entry's contents."""
+    entry = args.entry
+    if entry == POLICY:
+        raise ValueError("项目规则文件不能作为指令入口")
+    result = dict(entry=entry, lang=args.lang, status="unreadable")
+    kind = project.inspect(entry)
+    if kind == "missing":
+        status = "missing"
+    elif kind == "file":
+        try:
+            text = project.read(entry).replace("\r\n", "\n")
+        except (OSError, ValueError):
+            project.errors.append("无法读取入口，请核实文件大小、编码和权限")
+            return result
+        markers = re.findall(r"<!--\s*repo-steward\s*:", text, re.I)
+        lines = text.split("\n")
+        if not markers:
+            status = "absent"
+        elif (len(markers) != 2 or lines.count(BLOCK_START) != 1 or lines.count(BLOCK_END) != 1
+              or lines.index(BLOCK_START) > lines.index(BLOCK_END)):
+            status = "invalid"
+        else:
+            block = "\n".join(lines[lines.index(BLOCK_START):lines.index(BLOCK_END)+1])
+            status = "current" if block == instruction_block(project.policy, args.lang) else "drift"
+    else:
+        project.errors.append("入口受保护、存在边界冲突或不是普通文件")
+        return result
+    result["status"] = status
+    if not args.check and status in ("missing", "absent", "drift"):
+        result["block"] = instruction_block(project.policy, args.lang)
+    return result
 
 
 def directory(project, module, role):
@@ -774,7 +838,7 @@ def parser():
     cli = ArgumentParser(description="Repo Steward · 只读仓库检查 / read-only repository checks")
     cli.add_argument("--version", action="version", version=f"repo-steward {VERSION}")
     sub = cli.add_subparsers(dest="command", required=True)
-    for name, label in [("design", "最小设计"), ("place", "写前选址"), ("snapshot", "写前状态"),
+    for name, label in [("design", "最小设计"), ("contract", "核对项目指令"), ("place", "写前选址"), ("snapshot", "写前状态"),
                         ("check", "任务收尾"), ("audit", "结构体检"), ("plan", "迁移预览")]:
         p = sub.add_parser(name, help=label)
         p.add_argument("--root", required=True, help="项目根目录 / project root")
@@ -783,6 +847,10 @@ def parser():
         if name == "design":
             p.add_argument("--type", choices=["auto", *DESIGNS], default="auto")
             p.add_argument("--contract", action="store_true", help="预览可合并到项目说明的文件管理约定")
+        if name == "contract":
+            p.add_argument("--entry", type=relative, required=True, help="项目读取的公开指令文件 / instruction file")
+            p.add_argument("--lang", choices=["en", "zh"], default="en", help="约定语言 / block language")
+            p.add_argument("--check", action="store_true", help="约定缺失或不同步时退出 1 / require current block")
         if name == "place":
             p.add_argument("--snapshot", action="store_true", help="同时记录唯一候选路径的写前状态")
             p.add_argument("--name", required=True)
@@ -845,6 +913,8 @@ def execute(args):
                     body["action"] = "目标存在 Git 状态，先核实删除或跟踪情况"
                 elif not project.errors:
                     body["states"] = states
+    elif cmd == "contract":
+        body = inspect_contract(project, args)
     elif cmd == "design":
         body = design(project, args.type)
         if args.contract:
@@ -854,12 +924,21 @@ def execute(args):
     else:
         body = review(project, args, previous)
     blocked = bool(body.get("conflicts")) or any(item["block"] for item in body.get("findings", []))
+    if cmd == "contract":
+        blocked = body["status"] == "invalid" or (args.check and body["status"] != "current")
     code = 3 if project.errors else int(blocked)
     return dict(**header, command=cmd, **body,
                 skipped=project.skips, errors=project.errors, exit_code=code)
 
 
 def display(out):
+    if out.get("command") == "contract":
+        print(out["entry"], out["status"])
+        if "block" in out:
+            print(out["block"])
+        for error in out["errors"]:
+            print(error)
+        return
     if out.get("scope") == "staged":
         print("检查全部暂存新增路径，使用工作区规则，不推断改动归属")
     if "contract_draft" in out:

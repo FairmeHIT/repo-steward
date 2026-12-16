@@ -1,6 +1,6 @@
 ---
 name: repo-steward
-description: Plan repository layouts and file ownership, check files added by coding agents, audit existing repositories and preview safe refactors. 适用于项目立规、日常迭代选址与收尾、存量体检和授权修复。仅阅读代码或原位小改无需全仓检查。
+description: Plan repository layouts, persist file placement rules across sessions, choose where new files belong, audit clutter and preview refactors. 用于建立项目契约、判断新增脚本与日志放哪里、核对跨包改动、整理混乱的仓库。普通阅读或原位小改无需调用。
 ---
 
 # 仓库管家
@@ -18,7 +18,7 @@ description: Plan repository layouts and file ownership, check files added by co
 
 读[目录设计与契约](references/project-design.md)。按工作流、部署边界和交付物设计最小结构。用 `design --root ROOT --contract` 预览，核对真实入口和例外。仅要求设计时不写文件。
 
-经授权将短约定合并到项目已有的 Agent 指令入口，复用等价条款。[规则模板](assets/policy-template.json)只供参考。单独审查规则变更并用正反例验证。规则改变后重新生成计划和下一批写前快照。
+经授权将短约定合并到项目已有的 Agent 指令入口，复用等价条款。需要跨会话核对时用 `contract --root ROOT --entry 入口 --lang zh` 预览，合并后加 `--check` 验证，避免重复追加。[规则模板](assets/policy-template.json)只供参考。单独审查规则变更并用正反例验证。规则改变后复核约定，重新生成计划和下一批写前快照。
 
 ## 存量治理
 
