@@ -2,7 +2,7 @@
 
 # Repo Steward
 
-**A Codex skill and read-only CLI for placing files, reviewing changes, and planning moves.**
+**A skill and read-only CLI for keeping repositories organized as coding agents work.**
 
 [![Tests](https://github.com/FairmeHIT/repo-steward/actions/workflows/test.yml/badge.svg)](https://github.com/FairmeHIT/repo-steward/actions/workflows/test.yml) [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](#start) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 
@@ -14,7 +14,13 @@
 
 **Repo Steward** helps coding agents follow the conventions of the repository they are working in. Before creating a file, look for an existing home. At the end of the task, review only the paths you touched.
 
-`Choose a location → Capture the baseline → Make the change → Check the affected paths`
+`Agree on a layout → Place files → Check changes → Review and repair`
+
+| Stage | What to do | What carries forward |
+| --- | --- | --- |
+| **Design** | Agree on directory ownership, entry points, and exceptions. | A short contract in the project's existing instructions |
+| **Iteration** | Reuse an existing file or choose a home before writing. Check the task paths afterward. | Explicit placement rules for repeat mistakes |
+| **Maintenance** | Audit, preview a small move, update callers, and verify rollback. | A tested fix and a rule to prevent recurrence |
 
 [![Four possible homes for probe.py, depending on its purpose](docs/placement.en.svg)](#placement)
 
@@ -41,7 +47,15 @@ If you only need it today, keep it in a task directory. If the team will run it 
 
 Choose the skill for natural-language requests or run the CLI directly. The checker needs **Python 3.10+** and uses only the standard library. Git adds tracking information. CLI messages are in Chinese. Command flags and JSON field names are in English.
 
-### Use the Codex skill
+### Use with a coding agent
+
+Ask your agent to read [SKILL.md](SKILL.md) from a trusted checkout. Give it the target repository root, then try this request.
+
+> Use Repo Steward to review this project's entry points and propose a short file placement contract. Reuse existing conventions. Show me the draft before changing files.
+
+For future sessions, merge the approved rules into the instructions your agent already reads. Keep a single authoritative copy. Agents without skill discovery can use the file path or the CLI directly.
+
+### Example installation for Codex
 
 For personal use, clone into an unused user skill directory.
 
@@ -78,7 +92,7 @@ To inspect another repository, use the script's absolute path and set `--root` t
 
 > $repo-steward Sketch a minimal evaluation project. Separate reusable code from run evidence. Show the layout before creating anything.
 
-Run `design --root . --type eval` for a preview. The default `auto` mode uses top-level names as clues. Choose a type explicitly for mixed projects. [Project layouts →](references/project-design.md)
+Run `design --root . --type eval --contract` to preview a contract. The default `auto` mode uses top-level names as clues. Confirm the actual build, test and release entry points. No files are created. [Project layouts →](references/project-design.md)
 
 <a id="place"></a>
 ### 📂 Choose a location
@@ -115,6 +129,8 @@ $before | python -I -S -B $cli check --root . --path tests/test_io.py --baseline
 
 Pass reviewed public documents with `--ref`. To check outgoing links in a changed document, also include it in `--path`. Reference-only documents are checked for links to the selected paths. [Task boundaries →](references/lifecycle.md)
 
+**Before committing**, run `python3 -I -S -B scripts/repo_steward.py check --root . --staged` in a trusted Git checkout. It compares all staged additions against HEAD, including rename destinations, using the current working tree policy. It covers files other agents staged too. It cannot see unstaged or ignored local outputs. No hooks are installed.
+
 <a id="audit"></a>
 ### 🗂️ Audit a repository
 
@@ -145,7 +161,7 @@ The CLI never moves, deletes, stages, or commits files. An authorized person or 
 <a id="policy"></a>
 ## Policy and exit codes
 
-To enable project rules, adapt the [policy template](assets/policy-template.json) as `.repo-steward.json` in the target root. Only `"version": 1` is required.
+To enable project rules, adapt the [policy template](assets/policy-template.json) as `.repo-steward.json` in the target root. Only `"version": 1` is required. Review rule changes separately. They invalidate existing snapshots and plans. Capture a new baseline before the next edit.
 
 <details>
 <summary>Example policy and pattern matching</summary>
@@ -154,6 +170,7 @@ To enable project rules, adapt the [policy template](assets/policy-template.json
 {
   "version": 1,
   "deny_root": ["*.log"],
+  "only_in": {"test_*.py": ["tests/", "packages/api/test/"]},
   "deny_tracked": [".tmp/", ".env"],
   "protect": ["archive/"],
   "locations": {"test": "tests"}
@@ -163,6 +180,7 @@ To enable project rules, adapt the [policy template](assets/policy-template.json
 | Field | Purpose |
 | --- | --- |
 | `deny_root` | Flag new files matching a root filename pattern |
+| `only_in` | Map filename patterns to permitted project-relative directory trees. All matching patterns apply. This checks placement. Use `locations` for suggestions. |
 | `deny_tracked` | Flag files newly added to the Git index |
 | `protect` | Extend built-in path protections |
 | `locations` | Suggest a directory for each role relative to its project or module |
@@ -174,7 +192,7 @@ Use forward slashes. A trailing slash denotes a fixed subtree. Other patterns ma
 | Exit | Meaning |
 | --- | --- |
 | `0` | Completed. Review suggestions, skipped paths, and plan conflicts. |
-| `1` | A baseline confirms a new explicit policy violation in `check`. |
+| `1` | A snapshot or staged addition confirms a new explicit policy violation in `check`. |
 | `2` | Invalid arguments, policy, or input. |
 | `3` | Incomplete inspection. Review the reported errors. |
 

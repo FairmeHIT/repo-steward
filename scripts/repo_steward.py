@@ -13,7 +13,7 @@ import subprocess
 import sys
 from urllib.parse import unquote
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 POLICY = ".repo-steward.json"
 DEVICES = re.compile(r"(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])", re.I)
 EXCLUDED = {".git", ".hg", ".svn", "node_modules", "vendor", "third_party",
@@ -78,7 +78,7 @@ def unique(pairs):
 def parse_policy(raw):
     p = json.loads(raw, object_pairs_hook=unique)
     if (not isinstance(p, dict) or type(p.get("version")) is not int or p["version"] != 1
-            or p.keys() - {"version", "protect", "deny_root", "deny_tracked", "locations"}):
+            or p.keys() - {"version", "protect", "deny_root", "deny_tracked", "locations", "only_in"}):
         raise ValueError("规则版本或字段无效")
     for key in ("protect", "deny_root", "deny_tracked"):
         pats = p.get(key, [])
@@ -95,7 +95,25 @@ def parse_policy(raw):
         raise ValueError("locations 无效")
     for location in locations.values():
         relative(location)
+    routes = p.get("only_in", {})
+    if not isinstance(routes, dict):
+        raise ValueError("only_in 需要文件名模式到目录列表的映射")
+    for pattern, dirs in routes.items():
+        if (re.search(r"[/\[\]\\?]", pattern) or not isinstance(dirs, list) or not dirs):
+            raise ValueError("only_in 需要文件名模式和非空目录列表")
+        relative(pattern.replace("*", "x"))
+        for folder in dirs:
+            if not isinstance(folder, str) or "\\" in folder:
+                raise ValueError("only_in 目录需要正斜杠")
+            relative(folder.removesuffix("/"))
     return p
+
+
+def misplaced(path, policy):
+    """Every applicable filename pattern needs an allowed project-relative subtree."""
+    for pattern, dirs in policy.get("only_in", {}).items():
+        if matches(path, [pattern]) and not any(path.startswith(d.rstrip("/") + "/") for d in dirs):
+            yield pattern, dirs
 
 
 def linked(path, info, *, check_mount=True):
@@ -264,6 +282,27 @@ class Project:
         proc.check_returncode()
         return [os.fsdecode(p) for p in proc.stdout.split(b"\0") if p]
 
+    def staged_additions(self):
+        """Read index names only, including destinations of renames and the first commit."""
+        if not self.git:
+            self.errors.append("暂存区检查需要独立 Git 根目录")
+            return {}
+        try:
+            if self.run_git("ls-files", "--unmerged", "-z"):
+                self.errors.append("索引有未解决的冲突")
+                return {}
+            names = self.run_git("diff", "--cached", "--no-renames", "--no-ext-diff",
+                                 "--no-textconv", "--diff-filter=A", "--name-only", "-z", "--")
+            states = {}
+            for name in names:
+                if relative(name) != name:
+                    raise ValueError("非便携路径")
+                states[name] = {"kind": "file", "tracked": True, "git": "A "}
+            return states
+        except (ValueError, OSError, subprocess.SubprocessError):
+            self.errors.append("无法完整读取暂存新增路径")
+            return {}
+
     def versions(self, states, audit=False):
         if not self.git:
             return
@@ -304,7 +343,8 @@ def design(project, kind):
         signatures = [
             ("workspace", {".workspace"}), ("monorepo", {"packages", "pnpm-workspace.yaml"}),
             ("eval", {"evals", "benchmarks"}), ("research", {"notebooks", "paper"}),
-            ("agent", {"SKILL.md", ".agents", "skills"}), ("software", {"src", "package.json", "pyproject.toml"}),
+            ("agent", {"SKILL.md"}), ("software", {"src", "package.json", "pyproject.toml"}),
+            ("agent", {"skills"}),
             ("docs", {"docs"}),
         ]
         kind = next((k for k, markers in signatures if top & markers), "small")
@@ -319,6 +359,27 @@ def design(project, kind):
             name = next((n for n in sorted(top) if n.endswith((".py", ".js", ".ps1", ".sh"))), name)
         tree[name] = purpose
     return {"type": kind, "tree": tree, "note": "仅预览，复用已有入口，按实际交付物增设目录"}
+
+
+def contract(project, layout):
+    """Draft only. Never enable examples or overwrite a project's existing rules."""
+    kind = layout["type"]
+    scope = "按包确定归属，测试和工具随包维护" if kind == "monorepo" else "按调用方确定归属，优先更新已有文件"
+    if kind == "workspace":
+        scope = "先选独立项目，在项目内读取约定；工作空间根只维护跨项目入口"
+    lines = [scope + "。新增顶层目录前说明职责和使用方。"]
+    lines.extend(f"{path} 负责{role}。" for path, role in layout["tree"].items())
+    if kind != "workspace":
+        dirs = {role: directory(project, "", role) for role in ("temp", "log", "cache")}
+        lines.append(f"临时文件放 {dirs['temp']}/<task>/，普通日志放 {dirs['log']}/，"
+                     f"可重建缓存放 {dirs['cache']}/。三者默认留在本地。")
+    lines.extend([
+        "源码、测试和可公开的文档纳入版本管理。数据和证据保留，凭据不入库。",
+        "写前记录本次路径，收尾核对新增、移动两端与引用。旧文件先预览，授权后分批迁移并保留回退依据。",
+    ])
+    if project.policy:
+        lines.append(f"遵守 {POLICY} 中的现行规则。")
+    return lines
 
 
 def directory(project, module, role):
@@ -369,6 +430,10 @@ def place(project, args):
         action = "同名文件与配置目录不同，先核实复用，禁止直接新建或覆盖"
     if "/" not in path and matches(path, project.policy.get("deny_root", [])):
         action = "与项目根规则冲突，暂停并核查入口约束"
+    restrictions = dict(misplaced(path, project.policy))
+    if restrictions:
+        extra["only_in"] = restrictions
+        action = "候选路径违反 only_in，暂停并核实允许目录"
     return {"path": path, "action": action, "kind": kind, "purpose": role, **extra,
             "git_policy": "待核实，禁止自动入库" if kind in ("protected", "blocked", "dir") else
                           "本地" if role in ("temp", "cache", "log") else
@@ -451,7 +516,7 @@ def tracking_risk(path):
     return bool(PRIVATE.search(name) or name.endswith(".log"))
 
 
-def findings(project, states, before, texts, audit):
+def findings(project, states, before, texts, audit, staged=False):
     items = []
 
     def add(path, rule, impact, advice, *, explicit=False, new=False):
@@ -465,7 +530,8 @@ def findings(project, states, before, texts, audit):
     for path, now in states.items():
         old = before.get(path, {})
         kind = now["kind"]
-        new = old.get("kind") == "missing" and not old.get("tracked") and old.get("git", "  ") == "  "
+        new = staged or (old.get("kind") == "missing" and not old.get("tracked")
+                         and old.get("git", "  ") == "  ")
         if not audit:
             now["origin"] = ("新增" if new and kind == "file" else
                              "已有" if old.get("kind") == "file" else "未知")
@@ -473,7 +539,8 @@ def findings(project, states, before, texts, audit):
             pat = matches(path, project.policy.get("deny_tracked", []))
             if pat:
                 add(path, "deny_tracked " + pat, "本地文件进入索引", "复核提交范围和忽略规则",
-                    explicit=True, new=old.get("tracked") is False and not old.get("git", "").startswith("D"))
+                    explicit=True, new=staged or (old.get("tracked") is False
+                                                 and not old.get("git", "").startswith("D")))
             elif tracking_risk(path):
                 add(path, "跟踪风险", "可能提交本地或私有文件", "核实版本管理策略")
         if kind == "missing" and old.get("kind") == "file":
@@ -482,6 +549,9 @@ def findings(project, states, before, texts, audit):
         if kind != "file":
             continue
         name = posixpath.basename(path)
+        for pattern, dirs in misplaced(path, project.policy):
+            add(path, "only_in " + pattern, "文件位于约定目录之外",
+                "核实归属后选用 " + "、".join(dirs), explicit=True, new=new)
         if not now.get("ignored_output"):
             by_name[name.casefold()].append(path)
         if "/" not in path:
@@ -510,10 +580,16 @@ def findings(project, states, before, texts, audit):
 
 def review(project, args, previous):
     audit = args.command == "audit"
+    staged = args.command == "check" and args.staged
     shallow = audit and (args.scope == "workspace" or
                          (args.scope == "auto" and ".workspace" in project.entries(project.root)))
     result = {}
-    if audit:
+    if staged:
+        if args.no_git or args.path or args.baseline or args.ref:
+            raise ValueError("--staged 独立检查完整暂存新增清单，不接受路径、引用、基线或 --no-git")
+        states = project.staged_additions()
+        result["scope"] = "staged"
+    elif audit:
         result["scope"] = "workspace" if shallow else "project"
         states = {p: {"kind": k} for p, k in project.walk(shallow)}
         if shallow:
@@ -529,7 +605,7 @@ def review(project, args, previous):
                 raise ValueError("工作空间仅允许顶层引用文件")
     else:
         states = {p: {"kind": project.inspect(p)} for p in args.path}
-    if not shallow:
+    if not shallow and not staged:
         project.versions(states, audit)
     if args.command == "snapshot":
         return {"states": states}
@@ -539,7 +615,7 @@ def review(project, args, previous):
             or not isinstance(v.get("git", ""), str) for v in before.values()):
         raise ValueError("无效快照")
     texts = references(project, args.ref)
-    items = findings(project, states, before, texts, audit)
+    items = findings(project, states, before, texts, audit, staged)
     groups = defaultdict(list)
     for item in items:
         groups[item["rule"]].append(item["path"])
@@ -550,7 +626,7 @@ def review(project, args, previous):
                                     if s.get("ignored_output") and s["kind"] == "file")
     if not audit:
         result["states"] = states
-        result["baseline"] = bool(previous)
+        result["baseline"] = staged or bool(previous)
         result["unknown"] = [p for p, s in states.items() if s["origin"] == "未知"]
         result["outside_task"] = sorted(before.keys() - states.keys())
     return result
@@ -608,6 +684,8 @@ def plan(project, args, previous):
             reasons.append("源有工作区或索引状态，先核实归属")
         if "/" not in dst and matches(dst, project.policy.get("deny_root", [])):
             reasons.append("目标违反根目录规则")
+        for pattern, dirs in misplaced(dst, project.policy):
+            reasons.append(f"目标违反 only_in {pattern}，允许目录 " + "、".join(dirs))
         if src_state.get("tracked") and matches(dst, project.policy.get("deny_tracked", [])):
             reasons.append("目标禁止跟踪，需单独核实版本策略")
         if args.verify:
@@ -651,17 +729,19 @@ def parser():
         p.add_argument("--no-git", action="store_true", help="不调用 Git，跟踪状态未知")
         if name == "design":
             p.add_argument("--type", choices=["auto", *DESIGNS], default="auto")
+            p.add_argument("--contract", action="store_true", help="预览可合并到项目说明的文件管理约定")
         if name == "place":
             p.add_argument("--name", required=True)
             p.add_argument("--purpose", required=True, choices=LOCATIONS)
             p.add_argument("--module")
             p.add_argument("--task")
         if name in ("snapshot", "check"):
-            p.add_argument("--path", action="append", type=relative, required=True,
+            p.add_argument("--path", action="append", type=relative, required=name == "snapshot",
                            help="相对文件路径，可重复 / repeat for each file")
         if name in ("audit", "check", "plan"):
             p.add_argument("--ref", action="append", type=relative, default=[], help="公开文本引用方")
         if name == "check":
+            p.add_argument("--staged", action="store_true", help="按当前项目规则检查索引新增路径")
             p.add_argument("--baseline", choices=["-"], help="从标准输入读取 snapshot JSON")
         if name == "audit":
             p.add_argument("--scope", choices=["auto", "project", "workspace"], default="auto")
@@ -673,6 +753,8 @@ def parser():
 
 
 def execute(args):
+    if args.command == "check" and not (args.staged or args.path):
+        raise ValueError("请传入 --path 或 --staged")
     project = Project(args.root, args.no_git)
     cmd = args.command
     previous = {}
@@ -680,13 +762,18 @@ def execute(args):
     if getattr(args, "baseline", None) or getattr(args, "verify", None):
         previous = json.load(sys.stdin, object_pairs_hook=unique)
         expected = "snapshot" if cmd == "check" else "plan"
+        if (isinstance(previous, dict) and previous.get("root") == header["root"]
+                and "policy" in previous and previous["policy"] != project.policy):
+            raise ValueError("项目规则已变化。单独复核规则和已完成的改动，下一批写入前重新拍快照或重新生成计划")
         if (not isinstance(previous, dict) or previous.get("command") != expected
                 or any(previous.get(k) != v for k, v in header.items()) or previous.get("errors") != []):
-            raise ValueError("基线不完整、项目不同或规则变化")
+            raise ValueError("基线不完整、项目不同或 Git 模式变化")
     if cmd == "place":
         body = place(project, args)
     elif cmd == "design":
         body = design(project, args.type)
+        if args.contract:
+            body["contract_draft"] = contract(project, body)
     elif cmd == "plan":
         body = plan(project, args, previous)
     else:
@@ -698,6 +785,15 @@ def execute(args):
 
 
 def display(out):
+    if out.get("scope") == "staged":
+        print("检查全部暂存新增路径，使用工作区规则，不推断改动归属")
+    if "contract_draft" in out:
+        print("项目文件约定草案 · 仅预览，核实实际入口和例外后再合并")
+        for line in out["contract_draft"]:
+            print("-", line)
+        for error in out["errors"]:
+            print(error)
+        return
     if "findings" in out:
         print(f"检查 {out['inspected']} 项，发现 {len(out['findings'])} 条，引用文本 {len(out['references'])} 份")
         for rule in out["top"]:

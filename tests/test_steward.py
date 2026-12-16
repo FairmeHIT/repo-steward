@@ -69,6 +69,91 @@ class Steward(unittest.TestCase):
         self.assertEqual(self.call("audit")["findings"], [])
         self.assertEqual(self.call("design")["type"], "monorepo")
 
+    def test_contract_respects_local_layout_and_does_not_write(self):
+        self.write(".agents/skills/formatter/SKILL.md")
+        self.write("package.json", "{}")
+        self.write("lib/module.js")
+        self.write("test/module.js")
+        self.write(".repo-steward.json", '{"version":1,"locations":{"temp":"scratch"}}')
+        initial = self.inventory()
+        result = self.call("design", "--contract")
+        self.assertEqual(result["type"], "software")
+        self.assertEqual(set(result["tree"]), {"lib/", "test/"})
+        self.assertIn("scratch/<task>/", str(result["contract_draft"]))
+        self.assertEqual(self.call("design", "--contract"), result)
+        self.assertEqual(initial, self.inventory())
+
+    def test_placement_rule_across_lifecycle(self):
+        self.write(".repo-steward.json", json.dumps({
+            "version": 1, "only_in": {"test_*.py": ["tests/", "packages/api/test"]}}))
+        self.write("old/test_old.py")
+        self.write("packages/api/test/existing.py")
+        suggestion = self.call("place", "--module", "packages/api", "--name", "test_a.py",
+                               "--purpose", "test")
+        self.assertEqual(suggestion["path"], "packages/api/test/test_a.py")
+        self.assertNotIn("only_in", suggestion)
+        wrong = self.call("place", "--purpose", "tool", "--name", "test_a.py")
+        self.assertIn("only_in", wrong)
+        paths = ["old/test_old.py", "packages/api/test/test_a.py", "tests/unit/test_b.py",
+                 "tests_extra/test_c.py", "test_d.py"]
+        flags = [item for path in paths for item in ("--path", path)]
+        before = self.call("snapshot", *flags)
+        for path in paths[1:]:
+            self.write(path)
+        current = self.call("check", *flags, "--baseline", "-", data=before, code=1)
+        self.assertEqual({f["path"] for f in current["findings"] if f["block"]}, set(paths[-2:]))
+        self.assertFalse(any(f["block"] for f in self.call("check", *flags)["findings"]))
+        self.assertEqual(len(self.call("audit")["groups"]["only_in test_*.py"]), 3)
+        self.assertEqual(self.call("plan", "--move", paths[0], "src/test_old.py")["pending"], 0)
+        self.assertEqual(self.call("plan", "--move", paths[0], "tests/test_old.py")["pending"], 1)
+
+    def test_invalid_routes(self):
+        for rule in ([], {"test.py": []}, {"*/x.py": ["tests"]}, {"*": ["../folder"]},
+                     {"*.py": [""]}, {"*": "src"}, {"*.py": [None]}):
+            self.write(".repo-steward.json", json.dumps({"version": 1, "only_in": rule}))
+            self.call("audit", code=2)
+
+    def test_policy_change_requires_new_baseline(self):
+        flags = ("--path", "new.log")
+        old = self.call("snapshot", *flags)
+        self.policy()
+        changed = self.call("check", *flags, "--baseline", "-", data=old, code=2)
+        self.assertTrue(changed["errors"])
+        fresh = self.call("snapshot", *flags)
+        self.write("new.log")
+        self.call("check", *flags, "--baseline", "-", data=fresh, code=1)
+
+    def test_staged_requires_git_and_separate_scope(self):
+        self.call("check", "--staged", code=3)
+        self.call("check", "--staged", "--path", "x", code=2)
+        self.call("check", "--staged", "--no-git", code=2)
+        self.call("check", code=2)
+
+    @unittest.skipUnless(shutil.which("git"), "git unavailable")
+    def test_staged_catches_unreported_files_and_rename(self):
+        self.git("init", "-q")
+        self.write("old.log")
+        self.write("tools/probe.py")
+        self.git("add", "--", "old.log", "tools/probe.py")
+        self.assertEqual(self.call("check", "--staged")["inspected"], 2)
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                 "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+        self.policy()
+        self.write("old.log", "changed")
+        self.write("unreported.log")
+        self.write("parallel.log")
+        self.write(".env", "MUST_NOT_APPEAR")
+        self.git("mv", "tools/probe.py", "probe.py")
+        self.git("add", "-f", "--", "old.log", "unreported.log", ".env")
+        (self.root / "unreported.log").unlink()
+        before = self.inventory()
+        result = self.call("check", "--staged", code=1)
+        self.assertEqual({f["path"] for f in result["findings"] if f["block"]},
+                         {"unreported.log", ".env", "probe.py"})
+        self.assertEqual(result["inspected"], 3)
+        self.assertNotIn("MUST_NOT_APPEAR", str(result))
+        self.assertEqual(before, self.inventory())
+
     def test_baseline(self):
         self.policy()
         self.write("old.log")

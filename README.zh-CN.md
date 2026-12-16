@@ -2,7 +2,7 @@
 
 # Repo Steward · 仓库管家
 
-**通过 Codex 技能和只读命令行工具，为新文件选址、检查本次改动、预览文件迁移。**
+**一个帮助编程智能体持续维护仓库秩序的通用技能，配有只读命令行工具。**
 
 [![Tests](https://github.com/FairmeHIT/repo-steward/actions/workflows/test.yml/badge.svg)](https://github.com/FairmeHIT/repo-steward/actions/workflows/test.yml) [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](#start) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 
@@ -14,7 +14,13 @@
 
 **Repo Steward** 帮助编程 Agent 沿用项目已有的目录约定。新建文件前，先找能复用的维护入口。任务收尾时，只检查本次负责的路径。
 
-`判断归属 → 记录写前状态 → 完成改动 → 检查受影响路径`
+`约定目录职责 → 选择文件位置 → 检查本次改动 → 体检与修复`
+
+| 阶段 | 关键动作 | 为下一次任务留下什么 |
+| --- | --- | --- |
+| **设计初期** | 确定目录职责、固定入口和例外 | 写入项目现有指令的短契约 |
+| **日常迭代** | 写前判断能否复用，收尾只检查任务路径 | 对反复出现的错放问题制定明确规则 |
+| **存量治理** | 体检、分批预览、同步引用、验证和回退 | 经验证的修复和防止复发的约定 |
 
 [![同一个 probe.py 按用途选择四种去向](docs/placement.zh-CN.svg)](#placement)
 
@@ -41,7 +47,15 @@
 
 想用自然语言交代任务，可以安装技能。想直接查看结果，可以单独运行 CLI。检查器仅需 **Python 3.10+** 标准库，Git 可补充跟踪状态。命令行提示使用中文，参数名和 JSON 字段名使用英文。
 
-### 使用 Codex 技能
+### 配合编程智能体使用
+
+提供可信源码中的 [SKILL.md](SKILL.md) 路径和目标项目根，试试这条请求。
+
+> 使用 Repo Steward，核对现有入口和同类目录，起草一份简短的文件管理契约。沿用项目惯例，先预览，不改文件。
+
+希望下次任务继续遵守时，把认可的规则合并到智能体原本就会读取的项目指令里，同一条规则只维护一处。不支持自动发现技能的客户端也可以显式读取技能文件或直接运行 CLI。
+
+### 接入示例 · Codex
 
 个人使用时，确认目标目录空闲后运行以下命令。
 
@@ -78,7 +92,7 @@ python3 -I -S -B scripts/repo_steward.py audit --root . --no-git --ref README.md
 
 > $repo-steward 给评测工具设计最小目录，把可复用代码和每次运行的证据分开。先预览，暂不创建。
 
-运行 `design --root . --type eval` 预览评测项目结构。默认的 `auto` 模式按顶层名称推断项目类型，混合项目可以明确指定。[目录设计指南 →](references/project-design.md)
+运行 `design --root . --type eval --contract` 预览评测项目契约。默认的 `auto` 模式按顶层名称推断项目类型，实际构建、测试和发布入口仍需核实。预览不会创建文件。[目录设计指南 →](references/project-design.md)
 
 <a id="place"></a>
 ### 📂 选择文件位置
@@ -115,6 +129,8 @@ $before | python -I -S -B $cli check --root . --path tests/test_io.py --baseline
 
 用 `--ref` 指定确认可公开的文档。如果要检查已修改文档的出站链接，同时传入 `--path`。仅作为引用方的文档，检查器只核对其中指向本次路径的链接。[任务边界 →](references/lifecycle.md)
 
+**提交前**，可在可信 Git 仓库运行 `python3 -I -S -B scripts/repo_steward.py check --root . --staged`。它按当前工作区的规则检查相对 HEAD 新加入索引的路径，包括改名目标和其他人已暂存的文件。未暂存或仅在本地被忽略的文件仍需按任务检查。工具不自动安装钩子。
+
 <a id="audit"></a>
 ### 🗂️ 只读体检
 
@@ -145,7 +161,7 @@ CLI 不会移动、删除、暂存或提交文件。由获得授权的人或 Age
 <a id="policy"></a>
 ## 项目规则与退出码
 
-如需启用项目规则，将[规则模板](assets/policy-template.json)按需调整后保存为目标根目录的 `.repo-steward.json`。只有 `"version": 1` 必填。
+如需启用项目规则，将[规则模板](assets/policy-template.json)按需调整后保存为目标根目录的 `.repo-steward.json`。只有 `"version": 1` 必填。规则变更需单独复核，会使旧快照和迁移计划失效。下一批写入前重新记录基线。
 
 <details>
 <summary>规则示例与路径匹配方式</summary>
@@ -154,6 +170,7 @@ CLI 不会移动、删除、暂存或提交文件。由获得授权的人或 Age
 {
   "version": 1,
   "deny_root": ["*.log"],
+  "only_in": {"test_*.py": ["tests/", "packages/api/test/"]},
   "deny_tracked": [".tmp/", ".env"],
   "protect": ["archive/"],
   "locations": {"test": "tests"}
@@ -163,6 +180,7 @@ CLI 不会移动、删除、暂存或提交文件。由获得授权的人或 Age
 | 字段 | 用途 |
 | --- | --- |
 | `deny_root` | 检查根目录新增文件是否匹配禁止模式 |
+| `only_in` | 匹配文件名后，要求文件位于指定项目相对目录之一。命中多条模式时须逐条满足。 |
 | `deny_tracked` | 检查新加入 Git 索引的文件 |
 | `protect` | 在内置保护范围外增加受保护路径 |
 | `locations` | 按用途指定相对于项目或模块的目录 |
@@ -174,7 +192,7 @@ CLI 不会移动、删除、暂存或提交文件。由获得授权的人或 Age
 | 退出码 | 含义 |
 | --- | --- |
 | `0` | 命令完成。仍需查看建议、跳过项和计划冲突。 |
-| `1` | `check` 根据基线确认新增明确违规。 |
+| `1` | `check` 根据写前快照或暂存新增清单确认新增明确违规。 |
 | `2` | 参数、规则或输入无效。 |
 | `3` | 检查不完整，查看具体错误。 |
 
