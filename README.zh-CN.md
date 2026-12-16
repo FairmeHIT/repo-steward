@@ -59,6 +59,9 @@
 
 希望下次任务继续遵守时，把认可的规则合并到智能体原本就会读取的项目指令里，同一条规则只维护一处。不支持自动发现技能的客户端也可以显式读取技能文件或直接运行 CLI。
 
+<details>
+<summary>可选安装与客户端发现检查 · Codex 和 Pi</summary>
+
 ### 接入示例 · Codex
 
 个人使用时，确认目标目录空闲后运行以下命令。
@@ -75,6 +78,14 @@ git clone https://github.com/FairmeHIT/repo-steward.git "$HOME/.agents/skills/re
 
 是否自动调用取决于客户端。如果没有发现技能，可直接提供 `SKILL.md` 的绝对路径。参阅 [Codex 技能发现规则](https://developers.openai.com/codex/skills/)。
 
+### 在其他客户端核实技能发现
+
+Pi 单次会话可以用 `pi --skill /absolute/path/to/repo-steward/SKILL.md` 指向已核实的技能，再查看是否出现 `/skill:repo-steward`。项目级发现可能受信任设置影响。如果列出了同名副本，先确认当前使用的路径。
+
+验证自动调用时，在新会话里直接问“这个临时探针应该放哪里，接手人需要哪些信息？”。查看客户端是否实际加载了技能。仅凭回答合理无法确认调用。原位改错别字这类任务应保持轻量。
+
+</details>
+
 ### 单独运行 CLI
 
 ```sh
@@ -85,6 +96,12 @@ python3 -I -S -B scripts/repo_steward.py audit --root . --no-git --ref README.md
 ```
 
 第一条 Python 命令会建议使用 **`.tmp/timeout/probe.py`**，不会创建文件。第二条命令体检刚克隆的仓库。Windows 用户可以把 `python3` 换成 `py -3` 或 `python`。
+
+下文的命令简写省略了脚本路径。把 `audit --root .` 展开后可直接运行。
+
+```sh
+python3 -I -S -B scripts/repo_steward.py audit --root "../my-project" --no-git
+```
 
 检查其他仓库时，使用脚本绝对路径，`--root` 指向目标仓库，文件参数相对该目录填写。陌生仓库先加 `--no-git`，指定读取哪些文件前先了解[安全边界](SECURITY.md)。
 
@@ -120,7 +137,9 @@ python3 -I -S -B scripts/repo_steward.py contract --root . --entry AGENTS.md --l
 
 > $repo-steward 给 API 包补一个超时回归测试，沿用包里已有的测试目录。
 
-用 `--module packages/api` 限定所属模块。若 `place` 返回 `ambiguous`，结合调用方和包内惯例核对 `existing` 的同名文件或 `candidates` 的候选路径。例如，根级集成测试和包内单测可以并存。用 `design --root . --json` 查看 `signals` 中的布局线索和 `alternatives` 中的待确认选项。[选址示例 →](references/file-placement.md)
+用 `--module packages/api` 限定所属模块。若 `place` 返回 `ambiguous`，结合调用方和包内惯例核对 `existing` 的同名文件或 `candidates` 的候选路径。根级集成测试和包内单测可以并存。
+
+当 `basis` 为 `fallback` 时，CLI 在已有项目中没找到目录先例，或没找到指定模块。即使只列出一个 `tests/test_io.py`，也要先检查测试发现规则。假如包内测试由 `checks/` 收集，就沿用该目录，按需用 `snapshot --root . --new packages/api/checks/test_io.py --json` 记录基线。[选址示例 →](references/file-placement.md)
 
 普通原位编辑只需看差异和相关测试。已有明确先例的低风险新增，先核实目标空闲，收尾核对实际写入路径。需要执行明确规则、迁移文件、涉及多人共享或敏感内容时保留完整检查。
 
@@ -207,6 +226,8 @@ python3 -I -S -B scripts/repo_steward.py consolidate --root . --source ops.md --
 <a id="plan"></a>
 ### 🔀 预览文件迁移
 
+**升级提示**　0.9.x 的迁移计划需要在移动前重新生成并复核。若已移动，请对照原件和已保存的引用清单逐项核实。
+
 用 `--move` 指定来源和目标，重复传 `--ref` 列出已知引用方。即使命令执行成功，也要检查每一行的 `status` 和 `conflicts`。
 
 <details>
@@ -214,7 +235,7 @@ python3 -I -S -B scripts/repo_steward.py consolidate --root . --source ops.md --
 
 ```powershell
 $cli = 'scripts/repo_steward.py'
-$plan = python -I -S -B $cli plan --root . --move README.zh-CN.md docs/guide.md --ref README.md --json
+$plan = python -I -S -B $cli plan --root . --move README.zh-CN.md docs/guide.md --ref README.md --ref README.zh-CN.md --json
 $verified = $plan | python -I -S -B $cli plan --root . --verify - --json
 $verified | ConvertFrom-Json | Select-Object -ExpandProperty moves
 ```
@@ -227,7 +248,7 @@ $verified | ConvertFrom-Json | Select-Object -ExpandProperty moves
 
 </details>
 
-预览时通过 `--ref` 提供已核实可读的引用方。`plan --after` 会比对简单 Markdown 链接、静态 HTML 链接和 JSON 中精确匹配的项目相对路径值，核对预期目标与出现次数。即使链接能打开，也应复核 `missing_references`。锚点、动态调用和合并后的内容需要单独验收。
+预览时通过 `--ref` 提供已核实可读的引用方。`plan --after` 会核对 Markdown 单行内联链接和图片、静态 HTML 链接以及 JSON 中精确匹配的项目相对路径值，比较预期目标与出现次数。支持 `[指南](<user guide.md> "快速入门")` 这类写法。即使链接能打开，也应复核 `missing_references`。引用式链接、锚点、动态调用和合并后的内容需要单独验收。
 
 CLI 不会移动、删除、暂存或提交文件。由获得授权的人或 Agent 执行迁移并同步更新引用。简单的 Markdown 链接检查无法验证锚点、动态导入或外部调用。[验证与回退 →](references/audit-and-repair.md)
 

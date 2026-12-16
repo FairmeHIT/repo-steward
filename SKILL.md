@@ -1,11 +1,11 @@
 ---
 name: repo-steward
-description: Plan repository layouts, persist file placement rules, audit clutter, consolidate fragmented Markdown and preview refactors. 用于建立项目契约、判断新增脚本与日志放哪里、整合零散文档、核对交叉引用与仓库重构。普通阅读或原位小改无需调用。
+description: Design repository layouts and file placement rules. Use for unclear file ownership, temporary probes, session handoffs, clutter audits, document consolidation and checking references across moves. 设计项目目录与契约，判断临时文件和新增代码归属，维护任务交接，整理碎片文档，迁移时复核交叉引用。Skip routine reading, in-place edits and ordinary debugging. 普通阅读、原位小改和常规调试无需调用。
 ---
 
 # 仓库管家
 
-按用户语言交流。先定项目和模块边界，核实本地约定、实际调用方、同类文件和已有改动。接手时对照 HANDOFF.md 与现状。优先复用维护入口。约定冲突或证据不足时，说明候选和判断依据，不凭目录名替项目决定。
+按用户语言交流。先定项目和模块边界，核实本地约定、实际调用方、同类文件和已有改动。接手时对照 HANDOFF.md 与现状。优先复用维护入口，包括根目录或源码旁的先例。约定冲突或证据不足时，说明候选和判断依据，避免按默认模板另建平行目录。
 
 ## 按任务选择最短流程
 

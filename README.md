@@ -59,6 +59,9 @@ For everyday work, try “Add a boundary test for this package. Follow the exist
 
 For future sessions, merge the approved rules into the instructions your agent already reads. Keep a single authoritative copy. Agents without skill discovery can use the file path or the CLI directly.
 
+<details>
+<summary>Optional installation and discovery checks · Codex and Pi</summary>
+
 ### Example installation for Codex
 
 For personal use, clone into an unused user skill directory.
@@ -75,6 +78,14 @@ Open the target project in a new session and try this prompt.
 
 Automatic selection depends on the client. If the skill is missing, give the agent the absolute path to `SKILL.md`. See [Codex skill discovery](https://developers.openai.com/codex/skills/).
 
+### Check discovery in another client
+
+For a single Pi session, point to a trusted checkout with `pi --skill /absolute/path/to/repo-steward/SKILL.md`. Check for `/skill:repo-steward`. Project discovery can depend on trust settings. If multiple copies appear, verify which path is active before editing.
+
+To test automatic selection in a fresh session, ask “Where should this temporary probe go, and what should I leave for the next maintainer?” Check whether the client actually loaded the skill. A sensible answer alone cannot establish that. A typo fix in an existing file should stay lightweight.
+
+</details>
+
 ### Try the standalone CLI
 
 ```sh
@@ -85,6 +96,12 @@ python3 -I -S -B scripts/repo_steward.py audit --root . --no-git --ref README.md
 ```
 
 The first Python command suggests **`.tmp/timeout/probe.py`** without creating it. The second audits this checkout. On Windows, use `py -3` or `python` in place of `python3`.
+
+The workflows below use shorthand. Here is the full command for a short report on another project.
+
+```sh
+python3 -I -S -B scripts/repo_steward.py audit --root "../my-project" --no-git
+```
 
 To inspect another repository, use the script's absolute path and set `--root` to that repository. File arguments are relative to that root. For unfamiliar projects, start with `--no-git` and review the [security guidance](SECURITY.md) before supplying files.
 
@@ -120,7 +137,9 @@ The check compares one marked block and a fingerprint of the parsed policy. If t
 
 > $repo-steward Add a timeout regression test to the API package. Follow the package's existing test layout.
 
-Use `--module packages/api` to scope the search. If `place` returns `ambiguous`, compare `existing` files or `candidates` against the callers and package conventions. For example, a top-level integration suite can coexist with unit tests beside the code. Use `design --root . --json` to inspect the layout clues in `signals` and unresolved choices in `alternatives`. [Placement examples →](references/file-placement.md)
+Use `--module packages/api` to scope the search. If `place` returns `ambiguous`, compare `existing` files or `candidates` against the callers and package conventions. A top-level integration suite can coexist with unit tests beside the code.
+
+When `basis` is `fallback`, the CLI found no precedent in a populated project or could not find the requested module. Even a single suggestion like `tests/test_io.py` needs review. Check how the project discovers tests. If the package uses `checks/`, keep the test there and use `snapshot --root . --new packages/api/checks/test_io.py --json` for a baseline. [Placement examples →](references/file-placement.md)
 
 For a routine edit with no path changes, inspect the diff and run relevant tests. For a low-risk addition that follows a clear local convention, check the target is free and confirm the actual paths afterward. Keep the full checks for explicit policy enforcement, moves, shared ownership or sensitive files.
 
@@ -207,6 +226,8 @@ Add `--draft merged.md` to compare a separate draft with the originals. The CLI 
 <a id="plan"></a>
 ### 🔀 Preview a move
 
+**Upgrading from 0.9.x?** Regenerate and verify move plans before moving files. If a move already happened, compare the originals and saved caller list manually.
+
 List source and destination with `--move`. Repeat `--ref` for known callers. Review each row's `status` and `conflicts`, even when the command succeeds.
 
 <details>
@@ -214,7 +235,7 @@ List source and destination with `--move`. Repeat `--ref` for known callers. Rev
 
 ```powershell
 $cli = 'scripts/repo_steward.py'
-$plan = python -I -S -B $cli plan --root . --move README.zh-CN.md docs/guide.md --ref README.md --json
+$plan = python -I -S -B $cli plan --root . --move README.zh-CN.md docs/guide.md --ref README.md --ref README.zh-CN.md --json
 $verified = $plan | python -I -S -B $cli plan --root . --verify - --json
 $verified | ConvertFrom-Json | Select-Object -ExpandProperty moves
 ```
@@ -227,7 +248,7 @@ After an authorized move with unchanged file contents, run `$verified | python -
 
 </details>
 
-Include reviewed callers in the original `--ref` list. `plan --after` compares expected targets and counts for simple Markdown links, static HTML links and exact project-relative path values in JSON. Review `missing_references` even when a replacement link opens successfully. Verify anchors, dynamic consumers and merged content separately.
+Include reviewed callers in the original `--ref` list. `plan --after` compares expected targets and counts for single-line inline Markdown links and images, static HTML links and exact project-relative path values in JSON. This includes links such as `[guide](<user guide.md> "Start here")`. Review `missing_references` even when a replacement link opens successfully. Verify reference-style links, anchors, dynamic consumers and merged content separately.
 
 The CLI never moves, deletes, stages, or commits files. An authorized person or agent performs the move and updates references. Simple Markdown link checks cannot verify anchors, dynamic imports, or external consumers. [Verification and rollback →](references/audit-and-repair.md)
 

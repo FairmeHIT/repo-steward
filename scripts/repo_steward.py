@@ -14,7 +14,9 @@ import subprocess
 import sys
 from urllib.parse import unquote
 
-VERSION = "0.9.1"
+VERSION = "1.0.0"
+# Bump when the set of references recorded before relocation changes.
+PLAN_FORMAT = 2
 POLICY = ".repo-steward.json"
 OUTPUT_DIRS = ("dist", "release", "build", "out", ".tmp", ".cache", "logs")
 DEVICES = re.compile(r"(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])", re.I)
@@ -595,6 +597,27 @@ def place(project, args):
             kind = project.inspect(path)
         if existing and kind in ("missing", "file"):
             path, kind = existing[0], "file"
+            extra["basis"] = "existing"
+        elif "configured_path" in extra:
+            extra["basis"] = "configured"
+        elif kind == "missing":
+            if len(folders) > 1:
+                extra["basis"] = "only_in"
+            elif project.inspect(base) == "dir":
+                extra["basis"] = "directory"
+            elif matches(name, project.policy.get("only_in", {})) and not any(
+                    misplaced(path, project.policy)):
+                extra["basis"] = "only_in"
+            elif ((module and project.inspect(module) == "missing")
+                  or project.entries(project.root / module).keys() - {".git"}):
+                # A conventional name is not evidence of ownership in an established module.
+                restrictions = dict(misplaced(path, project.policy))
+                if restrictions:
+                    extra["only_in"] = restrictions
+                return dict(kind="ambiguous", basis="fallback", purpose=role, existing=[],
+                            candidates=[path], action="缺少本地先例，先核实模块和调用方，勿按默认值新建目录", **extra)
+            else:
+                extra["basis"] = "empty"
     action = {"missing": "候选新建", "file": "核实是否原位复用，禁止覆盖"}.get(kind, "暂停，核查边界或冲突")
     if role == "evidence" and kind in ("file", "missing"):
         action = "保护证据，核对运行编号与项目约定，禁止覆盖"
@@ -625,10 +648,33 @@ def references(project, refs, hashes=None):
     return result
 
 
-MD_LINK = re.compile(r"!?\[[^\]\n]*\]\(([^)\s]+)\)")
+# One-line inline links and images. Keep the destination separate from the title.
+MD_LINK = re.compile(
+    r"!?\[[^\[\]\r\n]*\]\([ \t]*(<[^<>\r\n]+>|(?:[^\s()<>]|\([^()\r\n\s]*\))+)"
+    r"""(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'|\([^()\r\n]*\)))?[ \t]*\)"""
+)
+MD_INLINE = re.compile(r"\x60\x60[^\x60\r\n]+\x60\x60|\x60[^\x60\r\n]+\x60|" + MD_LINK.pattern)
+
+
+def inline_links(raw):
+    # The first two alternatives consume common code spans without capturing a URL.
+    return (match for match in MD_INLINE.finditer(raw) if match[1])
+
+
+def markdown_links(text):
+    for location, raw in markdown_units("", text, strict=False):
+        if location[-1] != "code":
+            for match in inline_links(raw):
+                yield match[1]
+
+
+def markdown_url(link):
+    return link[1:-1] if link.startswith("<") and link.endswith(">") else link
 
 
 def link_target(document, link):
+    if document.lower().endswith(".md"):
+        link = markdown_url(link)
     dest = unquote(re.split(r"[?#]", link)[0]).replace("\\", "/")
     if not dest or dest.startswith("/") or ":" in dest:
         return None
@@ -644,7 +690,7 @@ def callers(path, texts):
         if p == path:
             continue
         if p.lower().endswith(".md"):
-            if any(link_target(p, link) == path for link in MD_LINK.findall(text)):
+            if any(link_target(p, link) == path for link in markdown_links(text)):
                 result.append(p)
                 continue
             # The displayed label may still contain the old basename after a move.
@@ -658,7 +704,7 @@ def broken_links(project, texts, scope=None):
     for path, content in texts.items():
         if not path.lower().endswith(".md"):
             continue
-        for link in MD_LINK.findall(content):
+        for link in markdown_links(content):
             target = link_target(path, link)
             if target in (None, "."):
                 continue
@@ -998,7 +1044,7 @@ def audit_map(project, states, texts, hashes):
     links = {}
     for path, content in texts.items():
         if path.lower().endswith(".md"):
-            targets = {link_target(path, link) for link in MD_LINK.findall(content)}
+            targets = {link_target(path, link) for link in markdown_links(content)}
             links[path] = sorted(p for p in targets if p in states and states[p]["kind"] == "file")
     return dict(areas=areas, identical=[paths for paths in by_hash.values() if len(paths) > 1],
                 links=links)
@@ -1095,7 +1141,7 @@ def move_links(project, texts):
     for doc, text in texts.items():
         ext = posixpath.splitext(doc)[1].lower()
         if ext == ".md":
-            links = MD_LINK.findall(text)
+            links = markdown_links(text)
         elif ext in (".htm", ".html"):
             parser = LocalHTML()
             try:
@@ -1131,7 +1177,7 @@ def move_links(project, texts):
                 yield doc, target
 
 
-def markdown_units(path, text):
+def markdown_units(path, text, *, strict=True):
     """Inventory Markdown with line locations, preserving fenced examples as one unit."""
     section = 0
     fence = None
@@ -1154,7 +1200,7 @@ def markdown_units(path, text):
             if heading:
                 section = line
             yield (path, line, line, section, "heading" if heading else "text"), raw
-    if fence:
+    if fence and strict:
         raise ValueError(f"{path} 含未闭合代码围栏，请核实原文")
 
 
@@ -1207,8 +1253,8 @@ def consolidation(project, args):
             # Preserve labels and literal text. Compare URLs by resolved target including fragments.
             parts, start = [], 0
             if location[-1] != "code":
-                for match in MD_LINK.finditer(raw):
-                    url = match[1]
+                for match in inline_links(raw):
+                    url = markdown_url(match[1])
                     dest = link_target(path, url)
                     suffix = url[len(re.split(r"[?#]", url, 1)[0]):]
                     key = ("local", dest, suffix) if dest else ("literal", url)
@@ -1314,7 +1360,7 @@ def after_move(project, previous):
     for src, dst in mapping.items():
         if dst not in texts or not src.lower().endswith(".md") or hashes[dst] != refs[src]:
             continue
-        for link in MD_LINK.findall(texts[dst]):
+        for link in markdown_links(texts[dst]):
             old, new = link_target(src, link), link_target(dst, link)
             if old and mapping.get(old, old) != new:
                 retargeted.append(dict(document=dst, before=old, after=new))
@@ -1422,26 +1468,33 @@ def parser():
     cli = ArgumentParser(description="Repo Steward · 只读仓库检查 / read-only repository checks")
     cli.add_argument("--version", action="version", version=f"repo-steward {VERSION}")
     sub = cli.add_subparsers(dest="command", required=True)
-    for name, label in [("design", "最小设计"), ("contract", "核对项目指令"), ("place", "写前选址"), ("snapshot", "写前状态"),
-                        ("check", "任务收尾"), ("audit", "结构体检"), ("plan", "迁移预览"),
-                        ("consolidate", "比对文档和整合稿")]:
+    for name, label in [
+        ("design", "Sketch a layout / 最小设计"),
+        ("contract", "Review project rules / 核对项目指令"),
+        ("place", "Choose a path / 写前选址"),
+        ("snapshot", "Capture a baseline / 写前状态"),
+        ("check", "Check task paths / 任务收尾"),
+        ("audit", "Inspect a tree / 结构体检"),
+        ("plan", "Preview a move / 迁移预览"),
+        ("consolidate", "Compare documents / 比对文档和整合稿"),
+    ]:
         p = sub.add_parser(name, help=label)
         p.add_argument("--root", required=True, help="项目根目录 / project root")
-        p.add_argument("--json", action="store_true", help="输出完整 JSON")
-        p.add_argument("--no-git", action="store_true", help="不调用 Git，跟踪状态未知")
+        p.add_argument("--json", action="store_true", help="Full JSON output / 输出完整 JSON")
+        p.add_argument("--no-git", action="store_true", help="Skip Git, tracking unknown / 不调用 Git，跟踪状态未知")
         if name == "design":
             p.add_argument("--type", choices=["auto", *DESIGNS], default="auto")
-            p.add_argument("--contract", action="store_true", help="预览可合并到项目说明的文件管理约定")
+            p.add_argument("--contract", action="store_true", help="Preview file placement rules / 预览可合并到项目说明的文件管理约定")
         if name == "contract":
             p.add_argument("--entry", type=relative, required=True, help="项目读取的公开指令文件 / instruction file")
             p.add_argument("--lang", choices=["en", "zh"], default="en", help="约定语言 / block language")
             p.add_argument("--check", action="store_true", help="约定缺失或不同步时退出 1 / require current block")
         if name == "place":
-            p.add_argument("--snapshot", action="store_true", help="同时记录唯一候选路径的写前状态")
-            p.add_argument("--name", help="文件名，summary 和 handoff 可省略")
+            p.add_argument("--snapshot", action="store_true", help="Include baseline if resolved / 同时记录唯一候选路径的写前状态")
+            p.add_argument("--name", help="Filename, optional for summary and handoff / 文件名，summary 和 handoff 可省略")
             p.add_argument("--purpose", required=True, choices=LOCATIONS)
-            p.add_argument("--module")
-            p.add_argument("--task")
+            p.add_argument("--module", help="Relative module directory / 模块相对目录")
+            p.add_argument("--task", help="Task ID for temp or evidence / 临时或证据任务标识")
         if name in ("snapshot", "check"):
             p.add_argument("--path", action="append", type=relative,
                            help="相对文件路径，可重复 / repeat for each file")
@@ -1449,22 +1502,22 @@ def parser():
             p.add_argument("--new", action="append", type=relative,
                            help="写前检查拟新建文件，可重复 / preflight each proposed new file")
         if name == "consolidate":
-            p.add_argument("--source", type=relative, action="append", required=True, help="原始 Markdown，可重复")
-            p.add_argument("--draft", type=relative, help="待核对的独立整合稿")
+            p.add_argument("--source", type=relative, action="append", required=True, help="Source Markdown, repeatable / 原始 Markdown，可重复")
+            p.add_argument("--draft", type=relative, help="Separate draft / 待核对的独立整合稿")
         if name in ("audit", "check", "plan", "consolidate"):
-            p.add_argument("--ref", action="append", type=relative, default=[], help="公开文本引用方")
+            p.add_argument("--ref", action="append", type=relative, default=[], help="Reviewed text caller, repeatable / 公开文本引用方")
         if name == "check":
-            p.add_argument("--staged", action="store_true", help="按当前项目规则检查索引新增路径")
-            p.add_argument("--baseline", choices=["-"], help="读取 snapshot、带快照的选址或复核通过的计划 JSON")
+            p.add_argument("--staged", action="store_true", help="Check staged additions / 按当前项目规则检查索引新增路径")
+            p.add_argument("--baseline", choices=["-"], help="Read baseline JSON from stdin / 读取 snapshot、带快照的选址或复核通过的计划 JSON")
         if name == "audit":
-            p.add_argument("--parent-git", metavar="ROOT", help="显式核对可信上级 Git 的项目子树")
+            p.add_argument("--parent-git", metavar="ROOT", help="Trusted parent checkout / 显式核对可信上级 Git 的项目子树")
             p.add_argument("--scope", choices=["auto", "project", "workspace"], default="auto")
-            p.add_argument("--map", action="store_true", help="目录概览、已声明文本的相同内容和文档链接")
+            p.add_argument("--map", action="store_true", help="Include layout, matches and links / 目录概览、已声明文本的相同内容和文档链接")
         if name == "plan":
             p.add_argument("--move", nargs=2, action="append", metavar=("FROM", "TO"))
             p.add_argument("--reason", default="按指定映射预览，归属待核实")
-            p.add_argument("--verify", choices=["-"], help="从标准输入读取原计划，复查变化")
-            p.add_argument("--after", choices=["-"], help="从标准输入读取执行前复核结果，检查纯搬迁结果")
+            p.add_argument("--verify", choices=["-"], help="Recheck plan from stdin / 从标准输入读取原计划，复查变化")
+            p.add_argument("--after", choices=["-"], help="Check move against verified plan from stdin / 从标准输入读取执行前复核结果，检查纯搬迁结果")
     return cli
 
 
@@ -1477,9 +1530,14 @@ def execute(args):
     cmd = args.command
     previous = {}
     header = dict(root=str(project.root), policy=project.policy, format=1, git_root=project.git)
+    if cmd == "plan":
+        header["plan_format"] = PLAN_FORMAT
     if getattr(args, "baseline", None) or getattr(args, "verify", None) or getattr(args, "after", None):
         previous = json.load(sys.stdin, object_pairs_hook=unique)
         expected = ("snapshot", "place", "plan") if cmd == "check" else ("plan",)
+        if (isinstance(previous, dict) and previous.get("command") == "plan"
+                and previous.get("plan_format") != PLAN_FORMAT):
+            raise ValueError("迁移计划格式不兼容。搬迁前重新生成计划并复核，已搬迁时请对照原件核查引用")
         if (isinstance(previous, dict) and previous.get("root") == header["root"]
                 and "policy" in previous and previous["policy"] != project.policy):
             raise ValueError("项目规则已变化。单独复核规则和已完成的改动，下一批写入前重新拍快照或重新生成计划")
@@ -1496,7 +1554,7 @@ def execute(args):
         body = place(project, args)
         if args.snapshot and body.get("kind") in ("missing", "file") and args.purpose != "evidence":
             path = body["path"]
-            if not body.get("only_in") and not (
+            if body.get("configured_path", path) == path and not body.get("only_in") and not (
                     "/" not in path and matches(path, project.policy.get("deny_root", []))):
                 states = {path: {"kind": body["kind"]}}
                 project.versions(states)

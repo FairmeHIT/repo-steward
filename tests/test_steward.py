@@ -82,6 +82,43 @@ class Steward(unittest.TestCase):
         reuse = self.call("place", "--purpose", "source", "--name", "screen.ts")
         self.assertEqual(reuse["path"], "app/screen.ts")
 
+    def test_generalization_unfamiliar_layout_withholds_default_snapshot(self):
+        self.write("components/payments/checks/test_amount.py")
+        self.write("site/content/intro.md")
+        before = self.inventory()
+        for role, name in (("test", "test_new.py"), ("source", "new.py"), ("doc", "new.md"),
+                           ("tool", "lint.py"), ("asset", "plot.svg")):
+            with self.subTest(role=role):
+                result = self.call("place", "--purpose", role, "--name", name, "--snapshot")
+                self.assertEqual((result["kind"], result["basis"]), ("ambiguous", "fallback"))
+                self.assertNotIn("path", result)
+                self.assertNotIn("states", result)
+        self.assertEqual(self.inventory(), before)
+
+    def test_generalization_module_evidence_is_local(self):
+        args = ("place", "--purpose", "test", "--name", "test_tax.py", "--snapshot")
+        self.write("tests/end_to_end.py")
+        self.assertEqual(self.call(*args)["basis"], "directory")
+        scoped = (*args, "--module", "packages/billing")
+        self.assertNotIn("states", self.call(*scoped))
+        self.write("packages/billing/checks/test_totals.py")
+        self.assertEqual(self.call(*scoped)["kind"], "ambiguous")
+        self.write(".repo-steward.json", '{"version":1,"locations":{"test":"checks"}}')
+        placed = self.call(*scoped)
+        self.assertEqual(placed["basis"], "configured")
+        self.assertIn("packages/billing/checks/test_tax.py", placed["states"])
+
+    def test_generalization_rule_and_existing_file_precede_fallback(self):
+        args = ("place", "--purpose", "test", "--name", "test_io.py", "--snapshot")
+        self.write(".repo-steward.json", '{"version":1,"only_in":{"test_*.py":["tests/"]}}')
+        self.assertEqual(self.call(*args)["basis"], "only_in")
+        self.write("test_io.py")
+        self.write(".repo-steward.json", '{"version":1,"locations":{"test":"checks"}}')
+        result = self.call(*args)
+        self.assertEqual(result["basis"], "existing")
+        self.assertEqual(result["path"], "test_io.py")
+        self.assertNotIn("states", result)
+
     def test_generalization_uses_only_real_markers(self):
         self.write("src")
         self.write("docs/index.md")
@@ -319,6 +356,30 @@ class Steward(unittest.TestCase):
         self.assertFalse(any(row["block"] for row in result["findings"]))
         self.call(*check, "--path", "extra.py", data=before, code=2)
 
+    def test_generalization_successive_tasks_reuse_handoff_and_keep_probes_local(self):
+        self.policy()
+        self.write("docs/other.md", "another editor")
+        paths = ["HANDOFF.md", "packages/api/test/test_price.py"]
+        for n in range(3):
+            with self.subTest(round=n):
+                denied = self.call("snapshot", "--new", "probe.py", "--new", "test_price.py", code=1)
+                self.assertEqual(set(denied["conflicts"]), {"probe.py", "test_price.py"})
+                probe = self.call("place", "--purpose", "temp", "--task", f"r{n}", "--name", "probe.py")
+                self.assertEqual(probe["path"], f".tmp/r{n}/probe.py")
+                handoff = self.call("place", "--purpose", "handoff")
+                self.assertEqual(handoff["path"], paths[0])
+                self.assertEqual(handoff["kind"], "file" if n else "missing")
+                flag = "--path" if n else "--new"
+                before = self.call("snapshot", flag, paths[0], flag, paths[1], "--new", probe["path"])
+                self.assertEqual(before["local_only"], {probe["path"]: ".tmp/"})
+                for p in paths + [probe["path"]]:
+                    self.write(p, f"round {n}")
+                flags = [v for p in paths + [probe["path"]] for v in ("--path", p)]
+                self.call("check", *flags, "--baseline", "-", data=before)
+        shape = self.call("audit", "--map")["map"]["structure"]
+        self.assertEqual(shape["handoffs"], ["HANDOFF.md"])
+        self.assertEqual((self.root / "docs/other.md").read_text(), "another editor")
+
     def test_preflight_collects_conflicts_without_partial_baseline(self):
         self.policy()
         self.write("tools/used.py")
@@ -372,6 +433,7 @@ class Steward(unittest.TestCase):
     def test_place_with_snapshot(self):
         args = ("place", "--name", "test_io.py", "--purpose", "test")
         before = self.call(*args, "--snapshot")
+        self.assertEqual(before["basis"], "empty")
         self.assertEqual(before["path"], "tests/test_io.py")
         self.assertEqual(before["states"][before["path"]]["kind"], "missing")
         self.write(before["path"])
@@ -881,6 +943,71 @@ class Steward(unittest.TestCase):
         self.assertEqual(wrong["broken_links"], [])
         update("new.md")
         self.assertTrue(self.call("plan", "--after", "-", data=before)["passed"])
+
+    def test_markdown_examples_are_not_live_references(self):
+        self.write("old.md")
+        self.write("README.md",
+                   '`[sample](missing.md)` [live](old.md) ``[sample](old.md)``\n'
+                   '~~~md\n[example](missing.md)\n~~~\n'
+                   '```\n[x](old.md)\n```\n')
+        audit = self.call("audit", "--ref", "README.md", "--map")
+        self.assertEqual(audit["map"]["links"]["README.md"], ["old.md"])
+        self.assertEqual(audit["findings"], [])
+        preview = self.call("plan", "--move", "old.md", "new.md", "--ref", "README.md")
+        self.assertEqual(preview["links"], [["README.md", "old.md"]])
+
+    def test_old_move_plan_cannot_certify_new_reference_checks(self):
+        src = self.write("old.md")
+        self.write("other.md")
+        self.write("README.md", '[guide](old.md "Title")')
+        preview = self.call("plan", "--move", "old.md", "new.md", "--ref", "README.md")
+        verified = self.call("plan", "--verify", "-", data=preview)
+        for plan in (preview, verified):
+            plan.pop("plan_format")
+            plan["links"] = []
+        self.call("plan", "--verify", "-", data=preview, code=2)
+        src.rename(self.root / "new.md")
+        self.write("README.md", '[guide](other.md "Title")')
+        failed = self.call("plan", "--after", "-", data=verified, code=2)
+        self.assertNotIn("passed", failed)
+        self.call("check", "--path", "new.md", "--baseline", "-", data=verified, code=2)
+
+    def test_after_checks_inline_titles_spacing_and_angle_destinations(self):
+        source = self.write("first (draft).md")
+        self.write("other.md")
+
+        def update(path):
+            encoded = path.replace(" ", "%20")
+            self.write("README.md", "\n".join([
+                f'[a]({encoded} "Read me")', f"[b]({encoded} 'Guide')",
+                f"![c](<{path}#start>)", f"[d](  {encoded}  )",
+                f'[e](<{path}> "Details")', f"[f]({encoded} (more))",
+                '[external](https://example.org/first.md "External")']))
+
+        update(source.name)
+        preview = self.call("plan", "--move", source.name, "new.md", "--ref", "README.md")
+        self.assertEqual(len(preview["links"]), 6)
+        before = self.call("plan", "--verify", "-", data=preview)
+        source.rename(self.root / "new.md")
+        update("other.md")
+        wrong = self.call("plan", "--after", "-", data=before, code=1)
+        self.assertEqual(wrong["missing_references"],
+                         [{"document": "README.md", "expected": "new.md", "count": 6}])
+        update("new.md")
+        self.assertTrue(self.call("plan", "--after", "-", data=before)["passed"])
+
+    def test_consolidate_angle_link_checks_title_fragment_and_target(self):
+        self.write("paper draft.md")
+        self.write("notes/a.md", '[paper](<../paper draft.md#intro> "Guide")')
+        self.write("notes/b.md", "Next steps")
+        args = ("consolidate", "--source", "notes/a.md", "--source", "notes/b.md",
+                "--draft", "combined.md")
+        self.write("combined.md", '[paper](<paper draft.md#intro> "Guide")\nNext steps')
+        self.assertTrue(self.call(*args)["preserved"])
+        self.write("combined.md", '[paper](<paper draft.md#other> "Guide")\nNext steps')
+        self.assertTrue(self.call(*args, code=1)["lost_links"])
+        self.write("combined.md", '[paper](<paper draft.md#intro> "Changed")\nNext steps')
+        self.assertTrue(self.call(*args, code=1)["missing"])
 
     def test_consolidate_reports_overlap_and_private_text_stays_local(self):
         self.write("docs/a.md", "# Overview\nShared marker ABC42.\nOne caveat.")
