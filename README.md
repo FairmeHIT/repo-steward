@@ -1,97 +1,154 @@
-# Repo Steward · 仓库管家
+<div align="center">
 
-[English](README.en.md) · [使用规则](SKILL.md) · [参与贡献](CONTRIBUTING.md) · [MIT](LICENSE)
+# Repo Steward
 
-让编程 Agent 在写文件前找到合适的位置，在收尾时只检查自己负责的改动。也可以单独运行只读命令行工具，检查存量问题、预览迁移和核对引用。
+**A Codex skill and read-only CLI for placing files, reviewing changes, and planning moves.**
 
-同一个 `probe.py` 在不同任务里有不同归属。排查超时时用 `.tmp/timeout/probe.py`，团队长期使用时优先复用 `tools/` 或 `scripts/`，回归用例沿用对应包的测试目录。如果根目录的文件已被部署脚本使用，先核实入口，保留原位。
+[![Tests](https://github.com/FairmeHIT/repo-steward/actions/workflows/test.yml/badge.svg)](https://github.com/FairmeHIT/repo-steward/actions/workflows/test.yml) [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](#start) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 
-## 快速体验
+[English](README.md) | [简体中文](README.zh-CN.md)
 
-需要 Python 3.10 或更高版本，仅使用标准库。Git 用于可选的跟踪状态检查。以下命令在克隆后的项目根执行。macOS 和 Linux 可按环境将 `python` 换成 `python3`，Windows 可用 `py -3`。
+[Task map](#map) · [Quick start](#start) · [Workflows](#workflows) · [Policy](#policy)
 
-```sh
-git clone https://github.com/FairmeHIT/repo-steward.git
-cd repo-steward
-python -I -S -B scripts/repo_steward.py --version
-python -I -S -B scripts/repo_steward.py place --root . --purpose temp --task timeout --name probe.py
-python -I -S -B scripts/repo_steward.py audit --root . --no-git --ref README.md
-```
+</div>
 
-第二条 Python 命令返回候选路径 `.tmp/timeout/probe.py`。它不会创建这个文件或目录。体检默认在终端展示前三类问题，添加 `--json` 可查看完整结果。
+**Repo Steward** helps coding agents follow the conventions of the repository they are working in. Before creating a file, look for an existing home. At the end of the task, review only the paths you touched.
 
-## 作为 Agent 技能使用
+`Choose a location → Capture the baseline → Make the change → Check the affected paths`
 
-将仓库克隆到下面两个位置之一，或将已有源码目录链接到该位置。只选一个入口，避免重复发现。安装前先检查源码，并确认目标路径空闲。
+[![Four possible homes for probe.py, depending on its purpose](docs/placement.en.svg)](#placement)
 
-| 使用范围 | 放置位置 |
-| --- | --- |
-| 个人所有项目 | `~/.agents/skills/repo-steward/` |
-| 单个项目 | `<项目根>/.agents/skills/repo-steward/` |
+<a id="placement"></a>
+## One script, four possible homes
 
-例如，在尚未安装的机器上使用用户级入口。以下命令可在 PowerShell 和 Bash 中执行。
+An API request times out. You write `probe.py` to reproduce it. **Who will run it next?**
+
+If you only need it today, keep it in a task directory. If the team will run it again, look for an existing tool or test suite. If deployment already calls the root script, moving it could break the next release. Check the callers first.
+
+<a id="map"></a>
+## Task map
+
+| I want to… | Start with | What I get |
+| --- | --- | --- |
+| 🧭 Lay out a new project | [`design`](#design) | A minimal tree and a reason for each directory |
+| 📂 Find a home for a new file | [`place`](#place) | A suggested path or existing candidates to review |
+| 🔎 Check just my changes | [`snapshot` → `check`](#check) | New policy violations separated from existing issues |
+| 🗂️ Review an unfamiliar repository | [`audit`](#audit) | Up to three priority groups, with evidence and coverage limits |
+| 🔀 Move a file safely | [`plan` → `plan --verify`](#plan) | A move preview, possible callers, conflicts, and rollback steps |
+
+<a id="start"></a>
+## Quick start
+
+Choose the skill for natural-language requests or run the CLI directly. The checker needs **Python 3.10+** and uses only the standard library. Git adds tracking information. CLI messages are in Chinese. Command flags and JSON field names are in English.
+
+### Use the Codex skill
+
+For personal use, clone into an unused user skill directory.
 
 ```sh
 git clone https://github.com/FairmeHIT/repo-steward.git "$HOME/.agents/skills/repo-steward"
 ```
 
-确认入口下直接包含 `SKILL.md`。在目标项目打开新会话，尝试以下请求。
+For a single project, use `.agents/skills/repo-steward/` inside that project instead. You can also link a trusted checkout. Choose one location and check that [SKILL.md](SKILL.md) sits directly inside it.
 
-- `$repo-steward 为评测工具设计最小目录，先不创建。`
-- `$repo-steward 给 API 包补超时回归测试，沿用现有测试入口。`
-- `$repo-steward 只读体检当前项目，给出优先处理的三类问题。`
-- `$repo-steward 预览把 guide.md 移入 docs/，核对 README.md 和回退条件。`
+Open the target project in a new session and try this prompt.
 
-技能支持隐式调用，无法拦截所有写盘。如果客户端未发现，可直接指定 [SKILL.md](SKILL.md) 的绝对路径。参阅 [Codex 技能发现规则](https://developers.openai.com/codex/skills/)。若通过联接或符号链接安装，卸载时只移除核实过的链接，保留源码。
+> $repo-steward Review this repository in English. Show the three most important issues, the paths involved, and what you skipped. Leave all files unchanged.
 
-## 直接运行 CLI
+Automatic selection depends on the client. If the skill is missing, give the agent the absolute path to `SKILL.md`. See [Codex skill discovery](https://developers.openai.com/codex/skills/).
 
-每个子命令都需要 `--root`。跨仓时使用脚本绝对路径，`--root` 指向业务项目。文件参数使用相对该目录的路径。所有示例均可加 `--no-git` 跳过 Git 子进程。处理陌生仓库时先阅读 [安全边界](SECURITY.md)。
+### Try the standalone CLI
 
-| 命令 | 使用场景 | 关键参数 |
-| --- | --- | --- |
-| design | 预览最小结构 | `--type auto` 或指定类型，见[设计指南](references/project-design.md) |
-| place | 判断选址及同名冲突 | `--name`、`--purpose`、`--module`、`--task`，见[选址示例](references/file-placement.md) |
-| snapshot | 保存写前状态到标准输出 | 重复传 `--path`，加 `--json` |
-| check | 只检查任务路径 | `--path`、`--baseline -`、`--ref`，见[生命周期](references/lifecycle.md) |
-| audit | 合并存量问题 | `--scope auto`、`project` 或 `workspace` |
-| plan | 预览及复核迁移 | 重复传 `--move FROM TO`，复核用 `--verify -` |
-
-### 把写前快照留在内存
-
-以下示例使用 PowerShell 7。在两次调用之间完成实际开发即可，也可以直接运行，观察文件未变化的结果。
-
-```powershell
-$cli = 'scripts/repo_steward.py'
-$before = python -I -S -B $cli snapshot --root . --path tests/test_io.py --json
-$before | python -I -S -B $cli check --root . --path tests/test_io.py --baseline - --json
+```sh
+git clone https://github.com/FairmeHIT/repo-steward.git
+cd repo-steward
+python3 -I -S -B scripts/repo_steward.py place --root . --purpose temp --task timeout --name probe.py
+python3 -I -S -B scripts/repo_steward.py audit --root . --no-git --ref README.md --json
 ```
 
-在 Bash 中可使用以下写法。
+The first Python command suggests **`.tmp/timeout/probe.py`** without creating it. The second audits this checkout. On Windows, use `py -3` or `python` in place of `python3`.
+
+To inspect another repository, use the script's absolute path and set `--root` to that repository. File arguments are relative to that root. For unfamiliar projects, start with `--no-git` and review the [security guidance](SECURITY.md) before supplying files.
+
+<a id="workflows"></a>
+## Workflows
+
+<a id="design"></a>
+### 🧭 Design a project
+
+> $repo-steward Sketch a minimal evaluation project. Separate reusable code from run evidence. Show the layout before creating anything.
+
+Run `design --root . --type eval` for a preview. The default `auto` mode uses top-level names as clues. Choose a type explicitly for mixed projects. [Project layouts →](references/project-design.md)
+
+<a id="place"></a>
+### 📂 Choose a location
+
+> $repo-steward Add a timeout regression test to the API package. Follow the package's existing test layout.
+
+Use `--module packages/api` to scope the search. If `place` returns `ambiguous`, compare the files in `existing` before creating another copy. [Placement examples →](references/file-placement.md)
+
+<a id="check"></a>
+### 🔎 Check only your changes
+
+Capture the paths before editing. Repeat `--path` for every file you own, including ignored outputs and both ends of a move. A missing baseline makes the check advisory. The tool cannot infer who changed a file.
+
+<details>
+<summary>Keep a snapshot in memory · Bash and PowerShell 7</summary>
+
+Run from the Repo Steward checkout. You can run both commands without editing to see an unchanged baseline.
 
 ```bash
 cli=scripts/repo_steward.py
 before=$(python3 -I -S -B "$cli" snapshot --root . --path tests/test_io.py --json)
+# Work on tests/test_io.py here.
 printf '%s\n' "$before" | python3 -I -S -B "$cli" check --root . --path tests/test_io.py --baseline - --json
 ```
 
-显式列出忽略文件、移动两端和实际修改的引用方。漏拍的路径只提示，快照无法判定并发改动的作者。仅传 `--ref` 时，增量检查关注指向本次路径的链接。对本次改动的文档同时传 `--path` 和 `--ref` 可检查出站链接。仅支持简单 Markdown 相对链接，不验证锚点、动态加载和外部调用。
+```powershell
+$cli = 'scripts/repo_steward.py'
+$before = python -I -S -B $cli snapshot --root . --path tests/test_io.py --json
+# Work on tests/test_io.py here.
+$before | python -I -S -B $cli check --root . --path tests/test_io.py --baseline - --json
+```
 
-### 体检和迁移预览
+</details>
 
-存在 `.workspace/` 时自动选择工作空间范围，只检查顶层与可选登记文件 `.workspace/projects.json`。其结构为 `{"projects":[{"path":"app"}]}`。需要深入某个项目时，显式选择该项目根。
+Pass reviewed public documents with `--ref`. To check outgoing links in a changed document, also include it in `--path`. Reference-only documents are checked for links to the selected paths. [Task boundaries →](references/lifecycle.md)
+
+<a id="audit"></a>
+### 🗂️ Audit a repository
+
+Use `audit --root .` for a short report or add `--json` for all findings, skipped paths, and errors. A repeated filename is a lead to investigate. Check its role and callers before merging anything.
+
+With `.workspace/` present, automatic scope covers the top level and optional `.workspace/projects.json` registry. The registry accepts `{"projects":[{"path":"app"}]}`. Select an individual project with `--root` for deeper inspection.
+
+<a id="plan"></a>
+### 🔀 Preview a move
+
+List source and destination with `--move`. Repeat `--ref` for known callers. Review each row's `status` and `conflicts`, even when the command succeeds.
+
+<details>
+<summary>Preview a documentation move and verify the plan · PowerShell 7</summary>
 
 ```powershell
 $cli = 'scripts/repo_steward.py'
-$plan = python -I -S -B $cli plan --root . --move README.en.md docs/guide.md --ref README.md --json
+$plan = python -I -S -B $cli plan --root . --move README.zh-CN.md docs/guide.md --ref README.md --json
 $plan | python -I -S -B $cli plan --root . --verify -
 ```
 
-计划读取源文件计算 SHA-256。复核时检查源、目标和已指定的引用方。即使退出码为 0，也要看每项的 `status` 和 `conflicts`。CLI 不执行移动、删除或提交。人工或 Agent 按授权执行，详见[迁移与回退](references/audit-and-repair.md)。
+The preview hashes the source with SHA-256. Verification checks for changes to the source, destination, and supplied references. The example leaves both README files in place.
 
-## 可选规则
+</details>
 
-在目标根创建 `.repo-steward.json` 才会启用自定义规则。先核实[示例模板](assets/policy-template.json)是否适合项目。最小配置如下。
+The CLI never moves, deletes, stages, or commits files. An authorized person or agent performs the move and updates references. Simple Markdown link checks cannot verify anchors, dynamic imports, or external consumers. [Verification and rollback →](references/audit-and-repair.md)
+
+<a id="policy"></a>
+## Policy and exit codes
+
+To enable project rules, adapt the [policy template](assets/policy-template.json) as `.repo-steward.json` in the target root. Only `"version": 1` is required.
+
+<details>
+<summary>Example policy and pattern matching</summary>
 
 ```json
 {
@@ -103,20 +160,26 @@ $plan | python -I -S -B $cli plan --root . --verify -
 }
 ```
 
-- `deny_root` 匹配新增的根文件名。开发前已存在的文件只提示。
-- `deny_tracked` 匹配新进入 Git 索引的文件，包括已有未跟踪文件。
-- `protect` 添加保护路径，忽略大小写，保留内置保护。
-- `locations` 指定相对项目或模块的目录。同名文件有多个候选时返回 `ambiguous`。
-
-除整数 `version` 外均可省略。使用正斜杠，末尾的 `/` 表示固定目录树。无斜杠的模式匹配文件名，其他模式匹配完整相对路径。支持 `*` 通配，可跨目录。禁止规则区分大小写。
-
-| 退出码 | 含义 |
+| Field | Purpose |
 | --- | --- |
-| 0 | 命令完成。仍可能有建议、存量问题、跳过项或计划冲突 |
-| 1 | check 有基线证据，确认新增明确违规 |
-| 2 | 参数、规则或输入无效 |
-| 3 | 访问、Git 或指定引用检查不完整 |
+| `deny_root` | Flag new files matching a root filename pattern |
+| `deny_tracked` | Flag files newly added to the Git index |
+| `protect` | Extend built-in path protections |
+| `locations` | Suggest a directory for each role relative to its project or module |
 
-普通体检不会因启发式建议失败。CI 使用增量检查时应区分新增违规和执行错误。工具不会自动安装 Git 钩子。可用 `python -I -S -B -X utf8 tests/test_steward.py -v` 运行测试。
+Use forward slashes. A trailing slash denotes a fixed subtree. Other patterns match a basename or, when they contain a slash, a full relative path. The wildcard `*` can span directories. Protection ignores case. Deny patterns are case-sensitive.
 
-[贡献指南](CONTRIBUTING.md) · [安全与隐私](SECURITY.md) · [MIT License](LICENSE)
+</details>
+
+| Exit | Meaning |
+| --- | --- |
+| `0` | Completed. Review suggestions, skipped paths, and plan conflicts. |
+| `1` | A baseline confirms a new explicit policy violation in `check`. |
+| `2` | Invalid arguments, policy, or input. |
+| `3` | Incomplete inspection. Review the reported errors. |
+
+## Contribute
+
+[Contributing](CONTRIBUTING.md) · [Security and privacy](SECURITY.md) · [MIT License](LICENSE)
+
+Run `python3 -I -S -B -X utf8 tests/test_steward.py -v` to test the CLI. Issues and pull requests are welcome in English or Chinese.

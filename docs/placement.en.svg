@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="446" viewBox="0 0 1160 446" role="img" aria-labelledby="title desc" lang="en" font-family="Arial, 'Microsoft YaHei', 'PingFang SC', sans-serif" fill="#10233e">
+  <title id="title">Where should probe.py live?</title>
+  <desc id="desc">Choose a path based on who uses the file and how long it needs to live.</desc>
+  <rect width="1160" height="446" rx="18" fill="#f6f8fb"/>
+  <g transform="translate(44 28)">
+    <path d="M0 4h14l5 6h20v24H0z" fill="#2657cf"/>
+    <path d="M9 18h20m-20 7h13" stroke="white" stroke-width="3"/>
+    <text x="55" y="28" font-size="27" font-weight="700">Where should probe.py live?</text>
+  </g>
+  <text x="1116" y="54" text-anchor="end" fill="#526886" font-size="16" font-weight="700" letter-spacing="2">REPO STEWARD</text>
+  <path d="M44 82H1116" stroke="#cdd8e7"/>
+  <rect x="44" y="185" width="230" height="134" rx="14" fill="#122947"/>
+  <path d="M73 212h24l11 11v29H73zM97 212v11h11" fill="none" stroke="#a8c6ff" stroke-width="2.6" stroke-linejoin="round"/>
+  <path d="M81 232h19m-19 8h13" stroke="#a8c6ff" stroke-width="2.6"/>
+  <text x="72" y="292" font-family="Consolas, 'Liberation Mono', monospace" font-weight="700" font-size="30" fill="#fff">probe.py</text>
+  <path d="M274 252H322M360 138H338Q322 138 322 154V350Q322 366 338 366H360M322 214H360M322 290H360" stroke="#8aa1c3" stroke-width="2.5" fill="none"/>
+  <circle cx="322" cy="252" r="5" fill="#2357c9"/>
+  <g transform="translate(360 108)">
+    <rect width="756" height="60" rx="10" fill="white" stroke="#d6dfeb"/>
+    <rect width="346" height="60" rx="10" fill="#e8effe"/>
+    <path d="M5 3h14m-14 18h14M7 3v4l5 5-5 5v4M17 3v4l-5 5 5 5v4" transform="translate(18 15) scale(1.25)" fill="none" stroke="#2357c9" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8"/>
+    <text x="64" y="38" fill="#2357c9" font-size="23" font-weight="700">One-off diagnosis</text>
+    <path d="M365 30h23m-8-8 8 8-8 8" fill="none" stroke="#8295af" stroke-width="2.5"/>
+    <text x="412" y="38" font-family="Consolas, 'Liberation Mono', monospace" font-size="24">.tmp/timeout/probe.py</text>
+  </g>
+  <g transform="translate(360 184)">
+    <rect width="756" height="60" rx="10" fill="white" stroke="#d6dfeb"/>
+    <rect width="346" height="60" rx="10" fill="#e1f5ef"/>
+    <path d="M3 6h6l2 3h10v11H3zM3 9h8" transform="translate(18 15) scale(1.25)" fill="none" stroke="#087869" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8"/>
+    <text x="64" y="38" fill="#087869" font-size="23" font-weight="700">Reusable tool</text>
+    <path d="M365 30h23m-8-8 8 8-8 8" fill="none" stroke="#8295af" stroke-width="2.5"/>
+    <text x="412" y="38" font-family="Consolas, 'Liberation Mono', monospace" font-size="24">tools/probe.py</text>
+  </g>
+  <g transform="translate(360 260)">
+    <rect width="756" height="60" rx="10" fill="white" stroke="#d6dfeb"/>
+    <rect width="346" height="60" rx="10" fill="#f0eafd"/>
+    <path d="M5 4h14v16H5zM8 12l3 3 5-6" transform="translate(18 15) scale(1.25)" fill="none" stroke="#7248b7" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8"/>
+    <text x="64" y="38" fill="#7248b7" font-size="23" font-weight="700">Regression test</text>
+    <path d="M365 30h23m-8-8 8 8-8 8" fill="none" stroke="#8295af" stroke-width="2.5"/>
+    <text x="412" y="38" font-family="Consolas, 'Liberation Mono', monospace" font-size="24">tests/test_timeout.py</text>
+  </g>
+  <g transform="translate(360 336)">
+    <rect width="756" height="60" rx="10" fill="white" stroke="#d6dfeb"/>
+    <rect width="346" height="60" rx="10" fill="#fff0d8"/>
+    <path d="M9 15l6-6M7 12l-2 2a4 4 0 0 0 6 6l2-2M17 12l2-2a4 4 0 0 0-6-6l-2 2" transform="translate(18 15) scale(1.25)" fill="none" stroke="#a4520a" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8"/>
+    <text x="64" y="38" fill="#a4520a" font-size="23" font-weight="700">Deployment entry point</text>
+    <path d="M365 30h23m-8-8 8 8-8 8" fill="none" stroke="#8295af" stroke-width="2.5"/>
+    <text x="412" y="38" font-size="24">Keep the existing path</text>
+  </g>
+</svg>
