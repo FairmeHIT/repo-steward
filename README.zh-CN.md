@@ -42,6 +42,7 @@
 | 🔎 只检查本次改动 | [`snapshot --new` → `check`](#check) | 写前发现路径冲突，收尾核对实际改动 |
 | 🗂️ 了解陌生仓库 | [`audit`](#audit) | 最优先的三类问题、判断依据和未覆盖范围 |
 | 🔀 搬迁文件 | [`plan` → `plan --verify`](#plan) | 迁移预览、潜在引用方、冲突和回退方法 |
+| 📚 整合 Markdown | [`consolidate`](#consolidate) | 相同与差异内容、原文位置及草稿复核 |
 
 <a id="start"></a>
 ## 快速开始
@@ -188,6 +189,19 @@ Git 模式下，同名和版本副本提示会排除被忽略的顶层 `.tmp`、
 
 存在 `.workspace/` 时，自动范围只覆盖顶层和可选登记文件 `.workspace/projects.json`。登记格式为 `{"projects":[{"path":"app"}]}`。要深入某个项目，用 `--root` 指向该项目根。
 
+<a id="consolidate"></a>
+### 📚 整合 Markdown
+
+> 对比两份指南，保留例外条款和出处，并列展示有冲突的要求，给出统一的阅读顺序。保留原稿不动。
+
+```sh
+python3 -I -S -B scripts/repo_steward.py consolidate --root . --source ops.md --source notes.md --ref README.md --json
+```
+
+将示例文件名替换为项目实际路径。结合 `shared`、`unique`、`similar` 中的行号查阅原文。相近的表述可能有不同的阈值或相反的指令，要核实生效范围和依据。
+
+加 `--draft merged.md` 对照独立草稿。CLI 比较非空行、围栏代码块、最近的标题和简单行内链接目标。原文缺失、所在章节变化或链接丢失时提示复核，合理改写也可能触发。即使检查通过，仍要审阅 `added` 中的新增主张。核对语义、锚点和调用方之前保留原稿。该命令全程只读。
+
 <a id="plan"></a>
 ### 🔀 预览文件迁移
 
@@ -249,7 +263,7 @@ CLI 不会移动、删除、暂存或提交文件。由获得授权的人或 Age
 | 退出码 | 含义 |
 | --- | --- |
 | `0` | 命令完成。仍需查看建议、跳过项和计划冲突。 |
-| `1` | 写前冲突、新增明确违规、`plan --after` 验证失败、契约标记异常，或 `contract --check` 发现约定缺失或过期。 |
+| `1` | 写前冲突、新增明确违规、`plan --after` 验证失败、`consolidate --draft` 提示复核、契约标记异常，或 `contract --check` 发现约定缺失或过期。 |
 | `2` | 参数、规则或输入无效。 |
 | `3` | 检查不完整，查看具体错误。 |
 

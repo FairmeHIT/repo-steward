@@ -1,6 +1,6 @@
 ---
 name: repo-steward
-description: Plan repository layouts, persist file placement rules across sessions, choose where new files belong, audit clutter and preview refactors. 用于建立项目契约、判断新增脚本与日志放哪里、核对跨包改动、整理混乱的仓库。普通阅读或原位小改无需调用。
+description: Plan repository layouts, persist file placement rules, audit clutter, consolidate fragmented Markdown and preview refactors. 用于建立项目契约、判断新增脚本与日志放哪里、整合零散文档、核对交叉引用与仓库重构。普通阅读或原位小改无需调用。
 ---
 
 # 仓库管家
@@ -24,7 +24,9 @@ description: Plan repository layouts, persist file placement rules across sessio
 
 体检或重构先读[体检与修复](references/audit-and-repair.md)。用 `audit --map` 结合公开入口核对项目边界、维护职责、契约缺口和产物去向。独立构建入口下的同名文件先分别查使用方。需要核对可信上级索引时显式传 `--parent-git`。按影响列可验证的问题和待核实项。
 
-检查碎片文档、极短文件和过深目录。先区分生成物、独立来源和可合并的同主题材料，列明引用方与合并后的章节映射。授权后分批迁移、更新引用并验证调用方。保留执行前通过的 `plan --verify - --json`，纯搬迁后传给 `plan --after -`，收尾检查移动两端和引用方。
+检查碎片文档、极短文件和过深目录。整合 Markdown 时先用 `consolidate` 找重复、独有与相近内容，再读原文判断语义、冲突、时效和来源。用 `--draft` 对照独立草稿，按[文档整合步骤](references/audit-and-repair.md#文档整合和主干深度)逐项复核。禁止仅凭相似度或文件名删稿。
+
+授权后分批迁移、更新引用并验证调用方。保留执行前通过的 `plan --verify - --json`，纯搬迁后传给 `plan --after -`，收尾检查移动两端和引用方。
 
 ## 检查边界
 

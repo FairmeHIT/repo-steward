@@ -42,6 +42,7 @@ If you only need it today, keep it in a task directory. If the team will run it 
 | 🔎 Check just my changes | [`snapshot --new` → `check`](#check) | Catch conflicts before writing and review the actual changes afterward |
 | 🗂️ Review an unfamiliar repository | [`audit`](#audit) | Up to three priority groups, with evidence and coverage limits |
 | 🔀 Move a file safely | [`plan` → `plan --verify`](#plan) | A move preview, possible callers, conflicts, and rollback steps |
+| 📚 Consolidate Markdown | [`consolidate`](#consolidate) | Shared text, differences, source locations and draft checks |
 
 <a id="start"></a>
 ## Quick start
@@ -188,6 +189,19 @@ In Git mode, duplicate-name and version-copy hints skip untracked files under ig
 
 With `.workspace/` present, automatic scope covers the top level and optional `.workspace/projects.json` registry. The registry accepts `{"projects":[{"path":"app"}]}`. Select an individual project with `--root` for deeper inspection.
 
+<a id="consolidate"></a>
+### 📚 Consolidate Markdown
+
+> Compare the two guides. Keep each exception and source. Show conflicting requirements side by side, then propose one reading order. Leave the originals unchanged.
+
+```sh
+python3 -I -S -B scripts/repo_steward.py consolidate --root . --source ops.md --source notes.md --ref README.md --json
+```
+
+Use your own files. Review `shared`, `unique` and `similar` at the reported lines. Similar wording can hide a changed threshold or a reversed instruction. Check which rule applies and why.
+
+Add `--draft merged.md` to compare a separate draft with the originals. The CLI compares nonblank lines, fenced code blocks, nearest headings and simple inline link targets. It flags missing text, changed context and lost links. A paraphrase can require review. Inspect `added` for unsupported claims even when the check passes. Keep the originals until you verify the meaning, anchors and callers. The command never writes or deletes files.
+
 <a id="plan"></a>
 ### 🔀 Preview a move
 
@@ -249,7 +263,7 @@ Use forward slashes. A trailing slash denotes a fixed subtree. Other patterns ma
 | Exit | Meaning |
 | --- | --- |
 | `0` | Completed. Review suggestions, skipped paths, and plan conflicts. |
-| `1` | A preflight conflict, a new explicit violation, a failed `plan --after`, invalid contract markers, or a missing or outdated block under `contract --check`. |
+| `1` | A preflight conflict, a new explicit violation, a failed `plan --after`, a draft requiring review under `consolidate --draft`, invalid contract markers, or a missing or outdated block under `contract --check`. |
 | `2` | Invalid arguments, policy, or input. |
 | `3` | Incomplete inspection. Review the reported errors. |
 

@@ -820,6 +820,83 @@ class Steward(unittest.TestCase):
         update("new.md")
         self.assertTrue(self.call("plan", "--after", "-", data=before)["passed"])
 
+    def test_consolidate_reports_overlap_and_private_text_stays_local(self):
+        self.write("docs/a.md", "# Overview\nShared marker ABC42.\nOne caveat.")
+        self.write("docs/b.md", "# Overview\nShared marker ABC42.\nSecond caveat.")
+        self.write("index.md", "[a](docs/a.md)")
+        initial = self.inventory()
+        args = ("consolidate", "--source", "docs/a.md", "--source", "docs/b.md", "--ref", "index.md")
+        report = self.call(*args)
+        self.assertEqual(len(report["shared"]), 2)
+        self.assertEqual([r["line"] for r in report["unique"]], [3, 3])
+        self.assertEqual(report["possible_callers"]["docs/a.md"], ["index.md"])
+        self.assertNotIn("ABC42", json.dumps(report))
+        self.assertEqual(self.inventory(), initial)
+        self.write("draft.md", "# Overview\nShared marker ABC42.\nOne caveat.\nSecond caveat.")
+        after = self.call(*args, "--draft", "draft.md")
+        self.assertTrue(after["preserved"])
+        self.assertEqual(len(after["matched"]), 4)
+        self.assertFalse(after["added"])
+
+    def test_consolidate_similar_is_not_equivalent(self):
+        self.write("a.md", "# 数值\n年度试验的验收成功率必须至少达到 95% 才允许发布。")
+        self.write("b.md", "# 数值\n年度试验的验收成功率必须至少达到 85% 才允许发布。")
+        args = ("consolidate", "--source", "a.md")
+        candidate = self.call(*args, "--source", "b.md")
+        self.assertTrue(candidate["similar"][0]["numbers_changed"])
+        report = self.call(*args, "--draft", "b.md", code=1)
+        self.assertFalse(report["preserved"])
+        self.assertEqual(report["missing"][0][0]["section"], 1)
+        self.assertEqual(report["added"][0]["line"], 2)
+        self.assertEqual(report["similar"][0]["left"]["line"], 2)
+
+    def test_consolidate_relocation_citation_and_anchor(self):
+        self.write("a/info.md")
+        self.write("b/info.md")
+        self.write("a/note.md", "[doc](info.md#x)\n[source](https://example.org/a)")
+        args = ("consolidate", "--source", "a/note.md", "--draft", "b/guide.md")
+        self.write("b/guide.md", "[doc](info.md#x)")
+        wrong = self.call(*args, code=1)
+        self.assertEqual(len(wrong["lost_links"]), 2)
+        self.assertFalse(wrong["unresolved_links"])
+        self.write("b/guide.md", "[doc](../a/info.md#y)\n[source](https://example.org/a)")
+        self.assertEqual(len(self.call(*args, code=1)["lost_links"]), 1)
+        self.write("b/guide.md", "[doc](../a/info.md#x)\n[source](https://example.org/a)")
+        self.assertTrue(self.call(*args)["preserved"])
+        (self.root / "a/info.md").unlink()
+        self.assertEqual(self.call(*args, code=1)["unresolved_links"][0]["status"], "missing")
+
+    def test_consolidate_flags_swapped_conditions_even_when_all_lines_remain(self):
+        self.write("a.md", "## Production\n95%\n## Sandbox\n80%")
+        self.write("b.md", "## Production\n80%\n## Sandbox\n95%")
+        result = self.call("consolidate", "--source", "a.md", "--draft", "b.md", code=1)
+        self.assertFalse(result["missing"])
+        self.assertEqual(len(result["context_changes"]), 2)
+        self.assertFalse(result["preserved"])
+
+    def test_consolidate_preserves_fenced_code_as_a_unit(self):
+        code = "~~~python\n# Example [x](unused.md)\n    x = 1\n~~~"
+        self.write("a.md", code)
+        self.write("b.md", code)
+        args = ("consolidate", "--source", "a.md", "--draft", "b.md")
+        report = self.call(*args)
+        self.assertEqual(report["source_links"], 0)
+        self.assertEqual(report["matched"][0]["source"][0]["end"], 4)
+        self.write("b.md", code.replace("    ", ""))
+        self.assertEqual(self.call(*args, code=1)["missing"][0][0]["kind"], "code")
+        self.write("b.md", "~~~\nno end")
+        self.call(*args, code=2)
+
+    def test_consolidate_rejects_incomplete_inputs(self):
+        self.write("a.md")
+        self.write("empty.md", " \n")
+        args = ("consolidate", "--source", "a.md")
+        self.call(*args, code=2)
+        for p in ["A.md", "a.md", "../x.md", "empty.md", "image.png"]:
+            self.call(*args, "--draft", p, code=2)
+        for p in ["missing.md", "runs/note.md", "private.md"]:
+            self.assertFalse(self.call(*args, "--draft", p, code=3)["complete"])
+
     def test_clashes(self):
         self.write("a")
         self.write("b")

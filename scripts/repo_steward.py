@@ -14,7 +14,7 @@ import subprocess
 import sys
 from urllib.parse import unquote
 
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 POLICY = ".repo-steward.json"
 OUTPUT_DIRS = ("dist", "release", "build", "out", ".tmp", ".cache", "logs")
 DEVICES = re.compile(r"(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])", re.I)
@@ -1081,6 +1081,156 @@ def move_links(project, texts):
                 yield doc, target
 
 
+def markdown_units(path, text):
+    """Inventory Markdown with line locations, preserving fenced examples as one unit."""
+    section = 0
+    fence = None
+    buffer = []
+    start = 0
+    for line, raw in enumerate(text.splitlines(), 1):
+        if fence:
+            buffer.append(raw)
+            if fence.fullmatch(raw):
+                yield (path, start, line, section, "code"), "\n".join(buffer)
+                fence = None
+            continue
+        opening = re.match(r"^ {0,3}(\x60{3,}|~{3,})", raw)
+        if opening:
+            marker = opening[1]
+            fence = re.compile(r" {0,3}" + marker[0] + "{" + str(len(marker)) + r",}\s*")
+            start, buffer = line, [raw]
+        elif raw.strip():
+            heading = re.match(r"^ {0,3}#{1,6}(?:\s|$)", raw)
+            if heading:
+                section = line
+            yield (path, line, line, section, "heading" if heading else "text"), raw
+    if fence:
+        raise ValueError(f"{path} 含未闭合代码围栏，请核实原文")
+
+
+def similar_units(candidates, draft):
+    """Bounded character-bigram comparison for review, never proof of equivalence."""
+    index = defaultdict(list)
+    matches = []
+    work = 0
+    for location, raw in candidates:
+        # Remove destinations to avoid grouping unrelated text with the same long URL.
+        text = re.sub(r"\s+", "", MD_LINK.sub(" ", raw).casefold())
+        if not 10 <= len(text) <= 1000:
+            continue
+        grams = set(zip(text, text[1:]))
+        work += sum(len(index[g]) for g in grams)
+        if work > 500000 or len(matches) >= 100:
+            return matches, True
+        overlap = Counter(pair for g in sorted(grams) for pair in index[g])
+        numbers = re.findall(r"\d+(?:\.\d+)?%?", text)
+        for (other, size, values), common in overlap.items():
+            if other[0] == location[0] or (draft and draft not in (other[0], location[0])):
+                continue
+            score = 2 * common / (size + len(grams))
+            if score >= 0.70:
+                matches.append(dict(left=other, right=location, dice=round(score, 3),
+                                    numbers_changed=values != tuple(numbers)))
+                if len(matches) >= 100:
+                    return matches, True
+        pair = (location, len(grams), tuple(numbers))
+        for gram in grams:
+            index[gram].append(pair)
+    return matches, False
+
+
+def consolidation(project, args):
+    """Check textual preservation. Do not infer whether a rewrite is semantically equivalent."""
+    paths = args.source + ([args.draft] if args.draft else [])
+    if len(paths) < 2 or len({p.casefold() for p in paths}) != len(paths):
+        raise ValueError("请提供至少两个不同的原稿，或一份原稿和独立草稿")
+    if any(not p.lower().endswith(".md") for p in paths):
+        raise ValueError("原稿和整合稿仅支持 Markdown (.md)")
+    texts = references(project, dict.fromkeys(paths + args.ref))
+    if project.errors:
+        return {"complete": False}
+    units, links, original, headings = defaultdict(list), defaultdict(list), {}, {}
+    for path in paths:
+        count = 0
+        for location, raw in markdown_units(path, texts[path]):
+            count += 1
+            # Preserve labels and literal text. Compare URLs by resolved target including fragments.
+            parts, start = [], 0
+            if location[-1] != "code":
+                for match in MD_LINK.finditer(raw):
+                    url = match[1]
+                    dest = link_target(path, url)
+                    suffix = url[len(re.split(r"[?#]", url, 1)[0]):]
+                    key = ("local", dest, suffix) if dest else ("literal", url)
+                    links[key].append(location)
+                    parts.extend((raw[start:match.start(1)], key))
+                    start = match.end(1)
+            parts.append(raw[start:])
+            key = tuple(parts)
+            units[key].append(location)
+            original.setdefault(key, raw)
+            if location[-1] == "heading":
+                headings[path, location[1]] = key
+        if not count:
+            raise ValueError(f"{path} 为空，请核实文档选择")
+
+    def positions(locations):
+        return [dict(path=p, line=a, end=b, section=s, kind=k) for p, a, b, s, k in locations]
+
+    def split(locations):
+        return ([loc for loc in locations if loc[0] != args.draft],
+                [loc for loc in locations if loc[0] == args.draft])
+
+    shared, unique_units, missing, added = [], [], [], []
+    matched, candidates, context_changes = [], [], []
+    for key, locations in units.items():
+        source, draft = split(locations)
+        if locations[0][-1] != "code" and not (draft and source):
+            candidates.append((locations[0], original[key]))
+        if not source:
+            added.extend(positions(draft))
+            continue
+        if len({loc[0] for loc in source}) > 1:
+            shared.append(positions(source))
+        else:
+            unique_units.extend(positions(source))
+        if args.draft and not draft:
+            missing.append(positions(source))
+        if draft and source:
+            matched.append(dict(source=positions(source), draft=positions(draft)))
+            contexts = {headings.get((p, section)) for p, _, _, section, _ in draft}
+            changed = [loc for loc in source if headings.get((loc[0], loc[3])) not in contexts]
+            if changed:
+                context_changes.append(dict(source=positions(changed), draft=positions(draft)))
+    similar, limited = similar_units(candidates, args.draft)
+    for pair in similar:
+        for side in ("left", "right"):
+            pair[side] = positions([pair[side]])[0]
+    callers_by_source = {p: callers(p, {r: texts[r] for r in args.ref}) for p in args.source}
+    source_links, lost, unresolved = 0, [], []
+    for key, locations in links.items():
+        source, draft = split(locations)
+        if source:
+            source_links += 1
+            if args.draft and not draft:
+                lost.append(positions(source))
+        if draft and key[0] == "local" and key[1] != ".":
+            try:
+                status = project.inspect(key[1])
+            except ValueError:
+                status = "outside"
+            if status not in ("file", "dir"):
+                unresolved.append(dict(status=status, locations=positions(draft)))
+    report = dict(complete=True, sources=args.source, draft=args.draft, shared=shared,
+                  similar=similar, similarity_limited=limited,
+                  unique=unique_units, source_links=source_links, possible_callers=callers_by_source)
+    if args.draft:
+        report.update(matched=matched, missing=missing, added=added, lost_links=lost, unresolved_links=unresolved,
+                      context_changes=context_changes,
+                      preserved=not (missing or context_changes or lost or unresolved or project.errors))
+    return report
+
+
 def after_move(project, previous):
     """Verify a pure relocation against the last pre-move verification, without granting a new baseline."""
     moves = previous.get("moves")
@@ -1223,7 +1373,8 @@ def parser():
     cli.add_argument("--version", action="version", version=f"repo-steward {VERSION}")
     sub = cli.add_subparsers(dest="command", required=True)
     for name, label in [("design", "最小设计"), ("contract", "核对项目指令"), ("place", "写前选址"), ("snapshot", "写前状态"),
-                        ("check", "任务收尾"), ("audit", "结构体检"), ("plan", "迁移预览")]:
+                        ("check", "任务收尾"), ("audit", "结构体检"), ("plan", "迁移预览"),
+                        ("consolidate", "比对文档和整合稿")]:
         p = sub.add_parser(name, help=label)
         p.add_argument("--root", required=True, help="项目根目录 / project root")
         p.add_argument("--json", action="store_true", help="输出完整 JSON")
@@ -1247,7 +1398,10 @@ def parser():
         if name == "snapshot":
             p.add_argument("--new", action="append", type=relative,
                            help="写前检查拟新建文件，可重复 / preflight each proposed new file")
-        if name in ("audit", "check", "plan"):
+        if name == "consolidate":
+            p.add_argument("--source", type=relative, action="append", required=True, help="原始 Markdown，可重复")
+            p.add_argument("--draft", type=relative, help="待核对的独立整合稿")
+        if name in ("audit", "check", "plan", "consolidate"):
             p.add_argument("--ref", action="append", type=relative, default=[], help="公开文本引用方")
         if name == "check":
             p.add_argument("--staged", action="store_true", help="按当前项目规则检查索引新增路径")
@@ -1300,6 +1454,8 @@ def execute(args):
                     body["action"] = "目标存在 Git 状态，先核实删除或跟踪情况"
                 elif not project.errors:
                     body["states"] = states
+    elif cmd == "consolidate":
+        body = consolidation(project, args)
     elif cmd == "contract":
         body = inspect_contract(project, args)
     elif cmd == "design":
@@ -1326,12 +1482,28 @@ def execute(args):
         blocked = body["status"] == "invalid" or (args.check and body["status"] != "current")
     if cmd == "plan" and args.after:
         blocked = not body["passed"]
+    if cmd == "consolidate" and args.draft:
+        blocked = not body.get("preserved")
     code = 3 if project.errors else int(blocked)
     return dict(**header, command=cmd, **body,
                 skipped=project.skips, errors=project.errors, exit_code=code)
 
 
 def display(out):
+    if out.get("command") == "consolidate" and out["complete"]:
+        print("跨文档相同组", len(out["shared"]), "独有位置", len(out["unique"]), "来源链接", out["source_links"])
+        print("措辞相近", len(out["similar"]), "仅展示部分候选" if out["similarity_limited"] else "")
+        for path, refs in out["possible_callers"].items():
+            print(path, "可能引用方", refs)
+        if out["draft"]:
+            print("待核实原文", len(out["missing"]), "新增位置", len(out["added"]),
+                  "章节变化", len(out["context_changes"]), "未保留链接", len(out["lost_links"]),
+                  "未解析链接", len(out["unresolved_links"]))
+        rows = out["missing"] if out["draft"] else [[loc] for loc in out["unique"][:8]]
+        for row in rows[:8]:
+            print(row[0]["path"], "行", row[0]["line"], "章节起始行", row[0]["section"])
+        print("仅核对文本和简单链接，需人工复核语义、上下文和来源。完整位置见 --json")
+        return
     if out.get("command") == "contract":
         print(out["entry"], out["status"])
         if "block" in out:
