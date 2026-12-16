@@ -13,7 +13,7 @@ import subprocess
 import sys
 from urllib.parse import unquote
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 POLICY = ".repo-steward.json"
 DEVICES = re.compile(r"(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])", re.I)
 EXCLUDED = {".git", ".hg", ".svn", "node_modules", "vendor", "third_party",
@@ -657,6 +657,10 @@ def plan(project, args, previous):
     texts = references(project, args.ref, hashes)
     paths = [p.casefold() for pair in pairs for p in pair]
     states = {p: {"kind": project.inspect(p)} for pair in pairs for p in pair}
+    if args.verify:
+        # Record the reviewed callers at the last pre-write check.
+        for path in texts:
+            states.setdefault(path, {"kind": "file"})
     project.versions(states)
     moves = []
     for i, (src, dst) in enumerate(pairs):
@@ -705,8 +709,11 @@ def plan(project, args, previous):
             reasons.append("检查不完整")
         row.update(status="暂停" if reasons else "待人工核准", conflicts=reasons)
         moves.append(row)
-    return {"moves": moves, "references": hashes,
-            "pending": sum(m["status"] == "待人工核准" for m in moves)}
+    pending = sum(m["status"] == "待人工核准" for m in moves)
+    result = {"moves": moves, "references": hashes, "pending": pending}
+    if args.verify and pending == len(moves) and not project.errors:
+        result["states"] = states
+    return result
 
 
 class ArgumentParser(argparse.ArgumentParser):
@@ -731,6 +738,7 @@ def parser():
             p.add_argument("--type", choices=["auto", *DESIGNS], default="auto")
             p.add_argument("--contract", action="store_true", help="预览可合并到项目说明的文件管理约定")
         if name == "place":
+            p.add_argument("--snapshot", action="store_true", help="同时记录唯一候选路径的写前状态")
             p.add_argument("--name", required=True)
             p.add_argument("--purpose", required=True, choices=LOCATIONS)
             p.add_argument("--module")
@@ -742,7 +750,7 @@ def parser():
             p.add_argument("--ref", action="append", type=relative, default=[], help="公开文本引用方")
         if name == "check":
             p.add_argument("--staged", action="store_true", help="按当前项目规则检查索引新增路径")
-            p.add_argument("--baseline", choices=["-"], help="从标准输入读取 snapshot JSON")
+            p.add_argument("--baseline", choices=["-"], help="读取 snapshot、带快照的选址或复核通过的计划 JSON")
         if name == "audit":
             p.add_argument("--scope", choices=["auto", "project", "workspace"], default="auto")
         if name == "plan":
@@ -761,15 +769,29 @@ def execute(args):
     header = dict(root=str(project.root), policy=project.policy, format=1, git_root=project.git)
     if getattr(args, "baseline", None) or getattr(args, "verify", None):
         previous = json.load(sys.stdin, object_pairs_hook=unique)
-        expected = "snapshot" if cmd == "check" else "plan"
+        expected = ("snapshot", "place", "plan") if cmd == "check" else ("plan",)
         if (isinstance(previous, dict) and previous.get("root") == header["root"]
                 and "policy" in previous and previous["policy"] != project.policy):
             raise ValueError("项目规则已变化。单独复核规则和已完成的改动，下一批写入前重新拍快照或重新生成计划")
-        if (not isinstance(previous, dict) or previous.get("command") != expected
+        if (not isinstance(previous, dict) or previous.get("command") not in expected
                 or any(previous.get(k) != v for k, v in header.items()) or previous.get("errors") != []):
             raise ValueError("基线不完整、项目不同或 Git 模式变化")
+        if cmd == "check" and previous["command"] != "snapshot":
+            states = previous.get("states")
+            if not isinstance(states, dict) or not states:
+                raise ValueError("缺少可复用快照，请检查候选路径或迁移复核结果")
+            if not set(args.path).issubset(states):
+                raise ValueError("路径超出选址或迁移复核范围，额外文件请单独检查")
     if cmd == "place":
         body = place(project, args)
+        if args.snapshot and body.get("kind") in ("missing", "file") and args.purpose != "evidence":
+            path = body["path"]
+            if not body.get("only_in") and not (
+                    "/" not in path and matches(path, project.policy.get("deny_root", []))):
+                states = {path: {"kind": body["kind"]}}
+                project.versions(states)
+                if not project.errors:
+                    body["states"] = states
     elif cmd == "design":
         body = design(project, args.type)
         if args.contract:

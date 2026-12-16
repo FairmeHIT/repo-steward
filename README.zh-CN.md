@@ -101,6 +101,10 @@ python3 -I -S -B scripts/repo_steward.py audit --root . --no-git --ref README.md
 
 用 `--module packages/api` 限定所属模块。如果 `place` 返回 `ambiguous`，先比较 `existing` 中列出的同名文件，确认是否需要新建。[选址示例 →](references/file-placement.md)
 
+普通原位编辑只需看差异和相关测试。已有明确先例的低风险新增，先核实目标空闲，收尾核对实际写入路径。需要执行明确规则、迁移文件、涉及多人共享或敏感内容时保留完整检查。
+
+给单个文件选址时，`place --root . --purpose test --name test_io.py --snapshot --json` 可同时记录基线。确认候选合适且输出包含 `states` 后，将整份 JSON 传给 `check --baseline -`，用 `--path` 指定同一路径。快照不授予覆盖已有文件的权限。
+
 <a id="check"></a>
 ### 🔎 只检查本次改动
 
@@ -149,10 +153,13 @@ $before | python -I -S -B $cli check --root . --path tests/test_io.py --baseline
 ```powershell
 $cli = 'scripts/repo_steward.py'
 $plan = python -I -S -B $cli plan --root . --move README.zh-CN.md docs/guide.md --ref README.md --json
-$plan | python -I -S -B $cli plan --root . --verify -
+$verified = $plan | python -I -S -B $cli plan --root . --verify - --json
+$verified | ConvertFrom-Json | Select-Object -ExpandProperty moves
 ```
 
 预览时计算源文件的 SHA-256。复核时检查源文件、目标和已指定的引用方是否变化。示例会将两份 README 都保留在原位。
+
+仅当整批复核通过时，复核结果才包含移动两端和已核对引用方的 `states`。保留执行前的完整结果，收尾时作为 `check --baseline -` 的输入，仅列实际改动路径。初始预览或复核失败的结果不能充当基线。
 
 </details>
 

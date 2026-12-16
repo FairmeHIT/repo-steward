@@ -101,6 +101,10 @@ Run `design --root . --type eval --contract` to preview a contract. The default 
 
 Use `--module packages/api` to scope the search. If `place` returns `ambiguous`, compare the files in `existing` before creating another copy. [Placement examples →](references/file-placement.md)
 
+For a routine edit with no path changes, inspect the diff and run relevant tests. For a low-risk addition that follows a clear local convention, check the target is free and confirm the actual paths afterward. Keep the full checks for explicit policy enforcement, moves, shared ownership or sensitive files.
+
+When choosing a single file, `place --root . --purpose test --name test_io.py --snapshot --json` can capture its baseline in the same call. If the candidate is appropriate and the output contains `states`, feed the whole JSON to `check --baseline -` with that exact `--path`. A snapshot does not authorize overwriting a file.
+
 <a id="check"></a>
 ### 🔎 Check only your changes
 
@@ -149,10 +153,13 @@ List source and destination with `--move`. Repeat `--ref` for known callers. Rev
 ```powershell
 $cli = 'scripts/repo_steward.py'
 $plan = python -I -S -B $cli plan --root . --move README.zh-CN.md docs/guide.md --ref README.md --json
-$plan | python -I -S -B $cli plan --root . --verify -
+$verified = $plan | python -I -S -B $cli plan --root . --verify - --json
+$verified | ConvertFrom-Json | Select-Object -ExpandProperty moves
 ```
 
 The preview hashes the source with SHA-256. Verification checks for changes to the source, destination, and supplied references. The example leaves both README files in place.
+
+If every move passes verification, the verified JSON includes `states` for both ends and the reviewed references. Keep this pre-move result for `check --baseline -` and list only the files you actually changed. A plain preview or a failed verification cannot serve as a baseline.
 
 </details>
 

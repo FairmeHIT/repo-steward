@@ -169,6 +169,51 @@ class Steward(unittest.TestCase):
         before["root"] += "2"
         self.call("check", *paths, "--baseline", "-", data=before, code=2)
 
+    def test_place_with_snapshot(self):
+        args = ("place", "--name", "test_io.py", "--purpose", "test")
+        before = self.call(*args, "--snapshot")
+        self.assertEqual(before["path"], "tests/test_io.py")
+        self.assertEqual(before["states"][before["path"]]["kind"], "missing")
+        self.write(before["path"])
+        check = ("check", "--baseline", "-", "--path", before["path"])
+        self.assertEqual(self.call(*check, data=before)["states"][before["path"]]["origin"], "新增")
+        self.call(*check, "--path", "other.py", data=before, code=2)
+        self.call(*check, data=self.call(*args), code=2)
+        self.write("test/test_io.py")
+        self.assertNotIn("states", self.call(*args, "--snapshot"))
+
+    def test_no_snapshot_for_blocked_placement(self):
+        self.policy()
+        for name, role in [("probe.py", "entry"), ("test_x.py", "tool"),
+                           (".env", "source"), ("r.json", "evidence")]:
+            result = self.call("place", "--name", name, "--purpose", role, "--task", "r1", "--snapshot")
+            self.assertNotIn("states", result)
+
+    def test_verified_plan_baseline(self):
+        source = self.write("old.md")
+        self.write("README.md", "[link](old.md)")
+        move = self.call("plan", "--move", "old.md", "new.md", "--ref", "README.md")
+        check = ("check", "--baseline", "-", "--path", "old.md", "--path", "new.md",
+                 "--path", "README.md", "--ref", "README.md")
+        self.call(*check, data=move, code=2)
+        verified = self.call("plan", "--verify", "-", data=move)
+        source.rename(self.root / "new.md")
+        result = self.call(*check, data=verified)
+        self.assertEqual(result["states"]["new.md"]["origin"], "新增")
+        self.assertEqual(result["unknown"], [])
+        self.assertIn("旧址引用", result["groups"])
+        self.write("README.md", "[link](new.md)")
+        self.assertEqual(self.call(*check, data=verified)["findings"], [])
+        self.assertNotIn("states", self.call("plan", "--verify", "-", data=move))
+
+    def test_changed_source_cannot_supply_baseline(self):
+        self.write("old.md")
+        move = self.call("plan", "--move", "old.md", "new.md")
+        self.write("old.md", "concurrent update")
+        failed = self.call("plan", "--verify", "-", data=move)
+        self.assertNotIn("states", failed)
+        self.call("check", "--path", "new.md", "--baseline", "-", data=failed, code=2)
+
     def test_existing_files_with_project_defaults(self):
         self.policy()
         self.write("packages/api/test/test_io.py")

@@ -19,8 +19,9 @@ description: Plan repository layouts and file ownership, check files added by co
 ## 日常开发
 
 - 写前先决定是否落盘。简短结论直接回复，长期事实优先更新权威文件。根据调用方、同类实例、框架入口、保留期和 Git 策略选址。核对实际路径、同名与大小写冲突、发布清单。配置目录与同名文件位置不一致时，先核实维护入口，避免平行副本。单问放哪就答路径和理由。疑难例子见 [文件选址](references/file-placement.md)。
-- 要新增、改名或移动时，记录本次路径写前状态和已有用户改动。用项目认可的 Python 3.10+ 运行本技能的 `scripts/repo_steward.py snapshot --root ROOT --path PATH --json`，重复传相对路径，保留输出在内存中。临时追加的路径可单独分批。跟踪实际写入，包括忽略文件、旧址、新址与引用方。
-- 收尾将对应快照从标准输入传给 `check --root ROOT --baseline - --path PATH`，只传本次实际负责的路径。无快照时省去基线参数，标明归属不确定。检查改名两端和使用方，核实用途改变和版本管理。并行改动单列，不能据 Git 状态认领。正常时简短收尾，不例行生成报告。详见 [生命周期和增量检查](references/lifecycle.md)。
+- 无路径变化的普通编辑只核对差异与相关测试。无强制规则且沿用明确位置的低风险新增，先确认原路径空闲，收尾核对本次写入清单及内容，可直接人工完成。涉及受保护内容、并发不明、策略检查、跨模块和迁移时保留完整核验。
+- 要做机器检查时，用 Python 3.10+ 运行本技能的 `scripts/repo_steward.py`。单文件选址可用 `place --snapshot --json`，多文件用 `snapshot --root ROOT --path PATH --json` 重复传路径。迁移用授权执行前的 `plan --verify - --json`。结果含 states 时直接作为写前快照，不再重复拍摄。
+- 将快照从标准输入传给 `check --root ROOT --baseline - --path PATH`，只传实际负责的路径，含已忽略文件、移动两端和相关引用方。额外文件单独分批。无基线则只提示，不认领并行改动。按 [生命周期和增量检查](references/lifecycle.md) 复核，正常时简短收尾，不例行生成报告。
 
 - 用户要求提交前检查时，可信独立 Git 仓库可运行 `check --root ROOT --staged` 补查整个暂存区的新增路径。明确标出范围，其他人的改动不认领。不要为运行检查而暂存文件。
 
