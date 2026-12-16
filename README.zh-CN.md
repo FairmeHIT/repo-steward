@@ -174,6 +174,10 @@ python3 -I -S -B scripts/repo_steward.py audit --root . --map --ref README.md --
 
 Git 模式下，同名和版本副本提示会排除被忽略的顶层 `.tmp`、`.cache`、`logs`、`dist`、`release`、`build` 和 `out` 目录中的未跟踪文件。明确规则仍然生效。
 
+**位于上级 Git 内的项目**。上级可信时，可用 `audit --root work/paper --parent-git work --map --json`。可选的 `parent_coverage` 仅对比该项目的可见文件和上级索引。先核实缺失旧址和未跟踪的源码，再判断能否恢复。该检查无法验证备份。
+
+**科研项目**。逐个指定已核实可读的文本，例如 `audit --root paper --map --ref index.html --ref main.tex --ref intro.tex --ref refs.bib --json`。用 `map.entries` 查项目指令入口，结合 `map.separate_entries` 复核不同论文工程的同名文件。`map.publications` 检查静态 HTML 本地链接、LaTeX 明文引用和常见文献键。注意 `skipped` 和 `incomplete`，`unresolved` 为 null 表示未完成外部文献键核对。工具不会启动浏览器或编译器，结果供复核。
+
 存在 `.workspace/` 时，自动范围只覆盖顶层和可选登记文件 `.workspace/projects.json`。登记格式为 `{"projects":[{"path":"app"}]}`。要深入某个项目，用 `--root` 指向该项目根。
 
 <a id="plan"></a>

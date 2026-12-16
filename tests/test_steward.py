@@ -501,6 +501,93 @@ class Steward(unittest.TestCase):
         self.assertEqual(report["referenced_root"], {"debug.py": ["deploy.ps1"]})
         self.assertNotIn("根目录散落候选", report["groups"])
 
+    def test_map_static_html_only_requested_documents(self):
+        self.write("web/assets/a b.png")
+        self.write("web/page.html", '<img src="assets/a%20b.png?v=1"><a href="#x">x</a>\n'
+                   '<a href="missing.png#fig">x</a><a href="https://example.com/">x</a>'
+                   '<img src="//example.com/remote"><a href="../../outside">x</a>')
+        self.write("web/other.html", '<base href="https://example.com"><img src="absent.png">')
+        self.assertFalse(self.call("audit", "--map")["findings"])
+        report = self.call("audit", "--map", "--ref", "web/page.html", "--ref", "web/other.html")
+        pubs = report["map"]["publications"]
+        self.assertEqual([(f["line"], f["target"]) for f in pubs["issues"]], [(2, "web/missing.png")])
+        self.assertEqual(len(pubs["skipped"]), 2)
+        self.assertEqual(report["top"][0], "HTML 本地链接")
+
+    def test_map_tex_bibliography_coverage_and_cycles(self):
+        self.write("paper/main.tex", r"\documentclass{article}\input{parts/intro}\bibliography{refs}")
+        self.write("paper/parts/intro.tex", r"\citep[see]{good, absent}\input{parts/intro} % \include{gone}")
+        self.write("paper/refs.bib", "@article{good,\n title={Example}}")
+        args = ("audit", "--map", "--ref", "paper/main.tex", "--ref", "paper/parts/intro.tex")
+        incomplete = self.call(*args)["map"]["publications"]["manuscripts"]["paper/main.tex"]
+        self.assertIsNone(incomplete["unresolved"])
+        self.assertEqual(incomplete["incomplete"], ["paper/refs.bib"])
+        report = self.call(*args, "--ref", "paper/refs.bib")
+        pub = report["map"]["publications"]
+        self.assertEqual(pub["manuscripts"]["paper/main.tex"]["unresolved"], ["absent"])
+        self.assertEqual([f["rule"] for f in pub["issues"]], ["BibTeX 引用键"])
+
+    def test_map_tex_absent_inputs_and_boundaries(self):
+        self.write("main.tex", r"\documentclass{book}\include{lost}\input{../x}\input{\macro}\input{runs/x}")
+        self.write("runs/x.tex")
+        self.write("unselected.tex", r"\documentclass{book}\input{notchecked}")
+        pubs = self.call("audit", "--map", "--ref", "main.tex")["map"]["publications"]
+        self.assertEqual([f["target"] for f in pubs["issues"]], ["lost.tex"])
+        self.assertEqual(len(pubs["skipped"]), 3)
+        self.assertNotIn("unselected.tex", pubs["manuscripts"])
+        area = self.call("audit", "--scope", "workspace", "--map", "--ref", "main.tex")["map"]
+        self.assertNotIn("publications", area)
+
+    def test_map_separates_entry_evidence_from_duplicates(self):
+        self.write("01_notes.md")
+        self.write("AGENTs.md")
+        self.write("papers/item.pdf")
+        self.write("papers/item.md")
+        flags = []
+        for name in ["first", "next"]:
+            self.write(name + "/main.tex", r"\documentclass{book}\input{intro}")
+            self.write(name + "/intro.tex", name)
+            flags += ["--ref", name + "/main.tex"]
+        result = self.call("audit", "--map", *flags)
+        layout = result["map"]
+        self.assertEqual(layout["entries"]["instructions"], ["AGENTs.md"])
+        self.assertEqual(layout["entries"]["numbered_notes"], ["01_notes.md"])
+        self.assertEqual(layout["markdown_pdf_pairs"], ["papers/item.md"])
+        self.assertEqual(len(layout["separate_entries"]), 2)
+        self.assertEqual(len(result["groups"]["同名候选"]), 2)
+
+    @unittest.skipUnless(shutil.which("git"), "git unavailable")
+    def test_parent_coverage_is_explicit_scoped_and_read_only(self):
+        parent = self.root.parent
+        self.git("-C", str(parent), "init", "-q")
+        (parent / "sibling.md").write_text("outside")
+        old = self.write("old.md")
+        self.write("kept.md")
+        self.git("-C", str(parent), "add", "-f", "--", "project", "sibling.md")
+        old.unlink()
+        self.write(".gitignore", "*.pdf\n")
+        self.write("new.pdf")
+        self.write("分析.md")
+        temp = self.inventory()
+        index = (parent / ".git/index").read_bytes()
+        self.assertNotIn("parent_coverage", self.call("audit"))
+        report = self.call("audit", "--parent-git", parent, "--map")
+        self.assertEqual(report["parent_coverage"], dict(indexed=2, tracked_visible=1,
+                         missing=["old.md"], ignored=["new.pdf"], untracked=[".gitignore", "分析.md"]))
+        self.assertEqual(report["map"]["areas"]["."]["tracked"], 1)
+        self.assertEqual(self.inventory(), temp)
+        self.assertEqual((parent / ".git/index").read_bytes(), index)
+
+    def test_parent_coverage_refuses_ambiguous_roots(self):
+        parent = self.root.parent
+        self.call("audit", "--parent-git", parent, code=2)
+        self.call("audit", "--parent-git", self.root, code=2)
+        self.call("audit", "--parent-git", parent, "--scope", "workspace", code=2)
+        self.call("audit", "--parent-git", parent, "--no-git", code=2)
+        (parent / ".git").mkdir()
+        self.write(".git/HEAD")
+        self.call("audit", "--parent-git", parent, code=2)
+
     def test_map_limits_evidence_to_selected_public_files(self):
         self.write(".repo-steward.json", '{"version":1,"locations":{"tool":"dev/bin"}}')
         self.write("README.md", "[guide](docs/guide.md) [data](runs/out.md)")

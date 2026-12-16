@@ -3,6 +3,7 @@ import argparse
 from collections import defaultdict
 import fnmatch
 import hashlib
+from html.parser import HTMLParser
 import json
 import os
 from pathlib import Path
@@ -13,8 +14,9 @@ import subprocess
 import sys
 from urllib.parse import unquote
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 POLICY = ".repo-steward.json"
+OUTPUT_DIRS = ("dist", "release", "build", "out", ".tmp", ".cache", "logs")
 DEVICES = re.compile(r"(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])", re.I)
 EXCLUDED = {".git", ".hg", ".svn", "node_modules", "vendor", "third_party",
             "third-party", ".venv", "venv", "__pycache__", ".tox"}
@@ -263,24 +265,68 @@ class Project:
                     queue.append(path)
                 yield path, kind
 
-    def run_git(self, *args):
+    def run_git(self, *args, worktree=None, stdin=None):
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         # Never let a malformed repository fall back to a parent backup checkout.
-        env.update(GIT_DIR=str(self.root / ".git"), GIT_WORK_TREE=str(self.root))
+        tree = worktree or self.root
+        env.update(GIT_DIR=str(tree / ".git"), GIT_WORK_TREE=str(tree))
         env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0")
-        # check-ignore rejects --literal-pathspecs. Only fixed directory names
-        # are passed to it. Exit 1 means that none matched.
+        # check-ignore rejects --literal-pathspecs. Use fixed directory names
+        # or NUL-separated project filenames on stdin.
         ignore = args[0] == "check-ignore"
         options = [] if ignore else ["--literal-pathspecs"]
         proc = subprocess.run(
             ["git", *options, "-c", "core.fsmonitor=false",
              "-c", "core.untrackedCache=false", *args],
             cwd=self.root, env=env, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=20)
-        if ignore and proc.returncode in (0, 1):
+            stderr=subprocess.DEVNULL, input=stdin,
+            stdin=subprocess.DEVNULL if stdin is None else None, timeout=20)
+        if ignore and proc.returncode == 1:
+            return []
+        if ignore and proc.returncode == 0 and stdin is None:
             return proc.stdout.decode("ascii").splitlines()
         proc.check_returncode()
         return [os.fsdecode(p) for p in proc.stdout.split(b"\0") if p]
+
+    def parent_coverage(self, parent, states):
+        """Read the nearest enclosing index, always with the project as Git's cwd."""
+        tree = Path(os.path.abspath(parent))
+        if tree not in self.root.parents:
+            raise ValueError("--parent-git 需要项目的上级目录")
+        for path in [self.root, *self.root.parents]:
+            try:
+                dot = path / ".git"
+                info = dot.lstat()
+            except FileNotFoundError:
+                if path == tree:
+                    raise ValueError("指定上级没有 Git 元数据")
+                continue
+            if path != tree or not stat.S_ISDIR(info.st_mode) or linked(dot, info):
+                raise ValueError("不可跨越独立仓库、链接或外部工作树")
+            break
+        visible = {p for p, s in states.items() if s["kind"] == "file"}
+        try:
+            indexed = set(self.run_git("ls-files", "-z", "--cached", "--", ".", worktree=tree))
+            other = visible - indexed
+            names = b"".join(os.fsencode(p) + b"\0" for p in sorted(other))
+            ignored = set(self.run_git("check-ignore", "-z", "--stdin", "--no-index",
+                                       worktree=tree, stdin=names)) if names else set()
+        except (OSError, subprocess.SubprocessError):
+            self.errors.append("上级 Git 索引或忽略规则不可用")
+            return None
+        for p, state in states.items():
+            state["tracked"] = p in indexed
+            if p in ignored and p.split("/")[0] in OUTPUT_DIRS:
+                state["ignored_output"] = True
+        missing = []
+        for p in sorted(indexed - visible):
+            try:
+                if "\\" not in p and self.inspect(p) == "missing":
+                    missing.append(p)
+            except ValueError:
+                self.errors.append("索引包含非便携路径")
+        return dict(indexed=len(indexed), tracked_visible=len(visible & indexed),
+                    missing=missing, untracked=sorted(other - ignored), ignored=sorted(other & ignored))
 
     def staged_additions(self):
         """Read index names only, including destinations of renames and the first commit."""
@@ -314,7 +360,7 @@ class Project:
                         states[p]["tracked"] = True
                 for state in states.values():
                     state.setdefault("tracked", False)
-                outputs = [p + "/" for p in ("dist", "release", "build", "out", ".tmp", ".cache", "logs")
+                outputs = [p + "/" for p in OUTPUT_DIRS
                            if states.get(p, {}).get("kind") == "dir"]
                 if outputs:
                     ignored = tuple(self.run_git("check-ignore", "--no-index", "--", *outputs))
@@ -682,6 +728,129 @@ def preflight(project, states, new):
     return result
 
 
+class LocalHTML(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.targets = []
+        self.has_base = False
+
+    def handle_starttag(self, tag, attrs):
+        for name, value in attrs:
+            if tag == "base" and name == "href":
+                self.has_base = True
+            elif name in ("src", "href") and value:
+                self.targets.append((self.getpos()[0], value.strip()))
+
+
+def publication_links(project, texts):
+    """Use explicit texts for content and the existing inventory for path evidence."""
+    issues, skipped, pages, manuscripts = [], [], {}, {}
+
+    def target(doc, line, path, rule):
+        try:
+            kind = project.inspect(path)
+        except ValueError:
+            kind = "blocked"
+        if kind == "missing" or (kind == "dir" and rule == "LaTeX 引用"):
+            issues.append(dict(path=doc, line=line, target=path, rule=rule))
+        elif kind not in ("file", "dir"):
+            skipped.append(dict(path=doc, line=line, reason=kind))
+        return kind
+
+    for doc, text in texts.items():
+        if not doc.lower().endswith((".html", ".htm")):
+            continue
+        parser = LocalHTML()
+        try:
+            parser.feed(text)
+            parser.close()
+        except (ValueError, AssertionError):
+            project.errors.append(f"{doc} HTML 解析不完整")
+            continue
+        if parser.has_base:
+            skipped.append(dict(path=doc, reason="base href"))
+            continue
+        links = set()
+        for line, raw in parser.targets:
+            path = link_target(doc, raw)
+            if path and path != "." and path not in links:
+                links.add(path)
+                target(doc, line, path, "HTML 本地链接")
+        pages[doc] = len(links)
+
+    sources = {p: re.sub(r"(?<!\\)%[^\n]*", "", t) for p, t in texts.items() if p.lower().endswith(".tex")}
+    for main, text in sources.items():
+        if not re.search(r"\\documentclass\b", text):
+            continue
+        queue, seen, inputs, bibs, keys = [main], set(), set(), set(), set()
+        incomplete = set()
+        while queue:
+            doc = queue.pop()
+            if doc in seen:
+                continue
+            seen.add(doc)
+            for line, content in enumerate(sources[doc].splitlines(), 1):
+                for command, names in re.findall(r"\\(input|include|bibliography|addbibresource)\s*\{([^{}]+)\}", content):
+                    is_bib = command in ("bibliography", "addbibresource")
+                    ext = ".bib" if is_bib else ".tex"
+                    for name in names.split(",") if command == "bibliography" else [names]:
+                        name = name.strip()
+                        if not name or any(c in name for c in "\\#$") or name.startswith("/") or ":" in name:
+                            skipped.append(dict(path=doc, line=line, reason="dynamic or absolute"))
+                            incomplete.add(doc)
+                            continue
+                        if not name.lower().endswith(ext):
+                            name += ext
+                        path = posixpath.normpath(posixpath.join(posixpath.dirname(main), name))
+                        (bibs if is_bib else inputs).add(path)
+                        kind = target(doc, line, path, "LaTeX 引用")
+                        if kind != "file" or path not in texts:
+                            incomplete.add(path)
+                        elif not is_bib:
+                            queue.append(path)
+                for group in re.findall(r"\\(?:cite\w*|parencite|textcite)\*?(?:\s*\[[^\]]*\])*\s*\{([^{}]*)\}", content):
+                    keys.update(k.strip() for k in group.split(",") if k.strip() and "\\" not in k)
+        unresolved = None
+        if bibs and not incomplete:
+            defined = {k for path in bibs for k in re.findall(
+                r"(?im)^\s*@\w+\s*[{(]\s*([^,\s]+)\s*,", texts[path])}
+            unresolved = sorted(keys - defined)
+            for key in unresolved:
+                issues.append(dict(path=main, target=key, rule="BibTeX 引用键"))
+        manuscripts[main] = dict(inputs=sorted(inputs), bibliographies=sorted(bibs), citation_count=len(keys),
+                                 unresolved=unresolved, incomplete=sorted(incomplete))
+    return dict(html=pages, manuscripts=manuscripts, issues=issues, skipped=skipped)
+
+
+def project_evidence(states, texts, publications):
+    files = {p for p, s in states.items() if s["kind"] == "file"}
+    root = sorted(p for p in files if "/" not in p)
+    instructions = [p for p in root if p.lower() in ("agents.md", "claude.md", "gemini.md")]
+    entries = dict(readmes=[p for p in root if p.lower().startswith("readme.") or p.lower() == "readme"],
+                   instructions=instructions, policy=POLICY in root,
+                   numbered_notes=[p for p in root if re.match(r"^\d+[-_ ].*\.md$", p, re.I)],
+                   standard_blocks=[p for p in instructions if BLOCK_START in texts.get(p, "")
+                                    and BLOCK_END in texts[p]])
+    owners = {}
+    for main, info in publications["manuscripts"].items():
+        folder = posixpath.dirname(main)
+        if not folder:
+            continue
+        for path in [main, *info["inputs"], *info["bibliographies"]]:
+            if path in files:
+                owners.setdefault(path, set()).add(main)
+        for path in files:
+            if posixpath.dirname(path) == folder and posixpath.basename(path).lower().startswith("build."):
+                owners.setdefault(path, set()).add(main)
+    by_name = defaultdict(list)
+    for path, roots in sorted(owners.items()):
+        if len(roots) == 1:
+            by_name[posixpath.basename(path).casefold()].append(dict(path=path, entry=next(iter(roots))))
+    parallel = [rows for rows in by_name.values() if len({r["entry"] for r in rows}) > 1]
+    pairs = sorted(p for p in files if p.endswith(".md") and p[:-3] + ".pdf" in files)
+    return dict(entries=entries, separate_entries=parallel, markdown_pdf_pairs=pairs)
+
+
 def audit_map(project, states, texts, hashes):
     """Describe visible top-level areas. Only explicitly reviewed texts supply content evidence."""
     locations = project.policy.get("locations", {})
@@ -744,7 +913,11 @@ def review(project, args, previous):
             if len(set(paths)) != len(paths):
                 raise ValueError("每个路径只列一次，不能同时声明为 --path 和 --new")
         states = {p: {"kind": project.inspect(p)} for p in paths}
-    if not shallow and not staged:
+    if audit and args.parent_git:
+        if shallow or args.no_git:
+            raise ValueError("--parent-git 只适用于可信项目体检，不可与工作空间模式或 --no-git 混用")
+        result["parent_coverage"] = project.parent_coverage(args.parent_git, states)
+    elif not shallow and not staged:
         project.versions(states, audit)
     if args.command == "snapshot":
         if args.new:
@@ -759,7 +932,16 @@ def review(project, args, previous):
     texts = references(project, args.ref, hashes)
     if hashes is not None:
         result["map"] = audit_map(project, states, texts, hashes)
+        if not shallow:
+            publications = publication_links(project, texts)
+            result["map"]["publications"] = publications
+            result["map"].update(project_evidence(states, texts, publications))
     items = findings(project, states, before, texts, audit, staged)
+    if audit and args.map and not shallow:
+        for issue in publications["issues"]:
+            items.append(dict(**issue, source="静态引用", level="待核实", origin="存量体检", block=False,
+                              impact="未解析到 " + issue["target"], advice="核实路径、生成步骤和引用范围"))
+        items.sort(key=lambda item: item["source"] not in (POLICY, "静态引用"))
     groups = defaultdict(list)
     for item in items:
         groups[item["rule"]].append(item["path"])
@@ -949,6 +1131,7 @@ def parser():
             p.add_argument("--staged", action="store_true", help="按当前项目规则检查索引新增路径")
             p.add_argument("--baseline", choices=["-"], help="读取 snapshot、带快照的选址或复核通过的计划 JSON")
         if name == "audit":
+            p.add_argument("--parent-git", metavar="ROOT", help="显式核对可信上级 Git 的项目子树")
             p.add_argument("--scope", choices=["auto", "project", "workspace"], default="auto")
             p.add_argument("--map", action="store_true", help="目录概览、已声明文本的相同内容和文档链接")
         if name == "plan":
@@ -1033,9 +1216,27 @@ def display(out):
             print(error)
         return
     if "findings" in out:
+        if out.get("parent_coverage"):
+            coverage = out["parent_coverage"]
+            print("上级 Git 项目子树，索引", coverage["indexed"], "可见已跟踪", coverage["tracked_visible"],
+                  "旧址缺失", len(coverage["missing"]), "未跟踪", len(coverage["untracked"]),
+                  "忽略", len(coverage["ignored"]))
         print(f"检查 {out['inspected']} 项，发现 {len(out['findings'])} 条，引用文本 {len(out['references'])} 份")
         if "map" in out:
             layout = out["map"]
+            if "entries" in layout:
+                entries = layout["entries"]
+                print("根级 README", entries["readmes"], "项目指令", entries["instructions"],
+                      "编号文档", len(entries["numbered_notes"]), "机器规则", entries["policy"])
+                pubs = layout["publications"]
+                print("独立入口同名线索", len(layout["separate_entries"]), "Markdown/PDF 同名配对",
+                      len(layout["markdown_pdf_pairs"]), "静态检查跳过", len(pubs["skipped"]))
+                for main, info in pubs["manuscripts"].items():
+                    print(main, "输入", len(info["inputs"]), "引用键", info["citation_count"],
+                          "未覆盖", len(info["incomplete"]), "未解析键",
+                          "未核对" if info["unresolved"] is None else len(info["unresolved"]))
+                for issue in pubs["issues"][:5]:
+                    print(issue["rule"], issue["path"], issue.get("line", ""), "→", issue["target"])
             for area, row in layout["areas"].items():
                 print(area, "可见文件", row["files"], "位置配置", row["configured"], "名称线索", row["hints"])
             for paths in layout["identical"]:
@@ -1064,7 +1265,7 @@ def display(out):
             print("无基线，无法确定是否新增")
         if out.get("scope") == "workspace":
             print("工作空间仅检查顶层和登记，不查询 Git")
-        elif not out["git_root"]:
+        elif not out["git_root"] and not out.get("parent_coverage"):
             print("未使用 Git，跟踪状态未知")
         for error in out["errors"]:
             print(error)

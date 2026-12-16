@@ -22,7 +22,9 @@ description: Plan repository layouts, persist file placement rules across sessio
 
 ## 存量治理
 
-体检或重构先读[体检与修复](references/audit-and-repair.md)。用 `audit --map` 区分目录配置、名称线索和公开文本证据。授权后分批迁移、更新引用并验证调用方。保留执行前通过的 `plan --verify - --json`，纯搬迁后传给 `plan --after -`，收尾检查移动两端和引用方。对反复错放提出最小规则并验证例外。
+体检或重构先读[体检与修复](references/audit-and-repair.md)。用 `audit --map` 结合公开入口核对项目边界、维护职责、契约缺口和产物去向。独立构建入口下的同名文件先分别查使用方。需要核对可信上级索引时显式传 `--parent-git`。按影响列可验证的问题和待核实项。
+
+授权后分批迁移、更新引用并验证调用方。保留执行前通过的 `plan --verify - --json`，纯搬迁后传给 `plan --after -`，收尾检查移动两端和引用方。对反复错放提出最小规则并验证例外。
 
 ## 检查边界
 

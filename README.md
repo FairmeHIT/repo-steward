@@ -174,6 +174,10 @@ python3 -I -S -B scripts/repo_steward.py audit --root . --map --ref README.md --
 
 In Git mode, duplicate-name and version-copy hints skip untracked files under ignored top-level `.tmp`, `.cache`, `logs`, `dist`, `release`, `build` and `out` directories. Explicit rules still apply.
 
+**Projects inside a larger checkout.** For a trusted parent, use `audit --root work/paper --parent-git work --map --json`. The optional `parent_coverage` section compares just that project's visible files with the enclosing index. Check missing paths and untracked source files before assuming the project can be restored. This does not verify backups.
+
+**Research projects.** Pass reviewed documents individually, for example `audit --root paper --map --ref index.html --ref main.tex --ref intro.tex --ref refs.bib --json`. Inspect `map.entries` for guidance files and `map.separate_entries` for same-name files associated with different manuscript builds. `map.publications` checks static local HTML links, literal LaTeX inputs and common citation keys. Check `skipped` and `incomplete`. A null `unresolved` means bibliography resolution was unavailable. No browser or compiler runs. Findings are advisory.
+
 With `.workspace/` present, automatic scope covers the top level and optional `.workspace/projects.json` registry. The registry accepts `{"projects":[{"path":"app"}]}`. Select an individual project with `--root` for deeper inspection.
 
 <a id="plan"></a>
