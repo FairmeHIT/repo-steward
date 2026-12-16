@@ -169,6 +169,74 @@ class Steward(unittest.TestCase):
         before["root"] += "2"
         self.call("check", *paths, "--baseline", "-", data=before, code=2)
 
+    def test_preflight_mixed_batch_is_read_only_and_reusable(self):
+        self.policy()
+        self.write("legacy.log")
+        initial = self.inventory()
+        paths = ["legacy.log", "packages/api/test/test_产品.py", ".tmp/io/trace.log"]
+        before = self.call("snapshot", "--path", paths[0], "--new", paths[1], "--new", paths[2])
+        self.assertEqual(self.inventory(), initial)
+        self.assertEqual(before["conflicts"], {})
+        self.assertEqual(before["local_only"], {paths[2]: ".tmp/"})
+        self.assertEqual(set(before["states"]), set(paths))
+        self.write(paths[1])
+        check = ("check", "--baseline", "-", "--path", paths[0], "--path", paths[1])
+        result = self.call(*check, data=before)
+        self.assertEqual(result["outside_task"], [paths[2]])
+        self.assertEqual(result["states"][paths[1]]["origin"], "新增")
+        self.assertFalse(any(row["block"] for row in result["findings"]))
+        self.call(*check, "--path", "extra.py", data=before, code=2)
+
+    def test_preflight_collects_conflicts_without_partial_baseline(self):
+        self.policy()
+        self.write("tools/used.py")
+        initial = self.inventory()
+        paths = ["probe.py", "src/test_net.py", "tools/used.py", "archive/a", "runs/R1/out", ".env"]
+        flags = [arg for path in paths for arg in ("--new", path)]
+        failed = self.call("snapshot", "--new", "tests/test_net.py", *flags, code=1)
+        self.assertEqual(set(failed["conflicts"]), set(paths))
+        self.assertIn("deny_root probe.py", failed["conflicts"]["probe.py"])
+        self.assertIn("packages/api/test/", str(failed["conflicts"]["src/test_net.py"]))
+        self.assertNotIn("states", failed)
+        self.call("check", "--path", "tests/test_net.py", "--baseline", "-", data=failed, code=2)
+        self.assertEqual(self.inventory(), initial)
+
+    def test_preflight_checks_implicit_parent_directories(self):
+        for a, b in [("src/a.py", "src/A.py"), ("Test/a", "test/b"), ("src/a/b", "src/a")]:
+            with self.subTest(a=a, b=b):
+                failed = self.call("snapshot", "--new", a, "--new", b, code=1)
+                self.assertTrue(failed["conflicts"])
+        self.call("snapshot", "--path", "existing", "--new", "existing/nested", code=1)
+        self.call("snapshot", "--new", "src/a", "--new", "src/b")
+
+    def test_preflight_requires_unambiguous_paths(self):
+        self.call("snapshot", code=2)
+        self.call("snapshot", "--new", "../x", code=2)
+        self.call("snapshot", "--new", "a/b", "--path", r"a\b", code=2)
+        self.call("snapshot", "--new", "a", "--new", "a", code=2)
+
+    @unittest.skipUnless(shutil.which("git"), "git unavailable")
+    def test_preflight_respects_deleted_git_files_and_local_only(self):
+        self.git("init", "-q")
+        self.policy()
+        path = "tools/old.py"
+        file = self.write(path)
+        self.git("add", "--", path)
+        self.git("-c", "user.name=Tester", "-c", "user.email=a@example.com", "commit", "-m", "seed")
+        file.unlink()
+        for staged in (False, True):
+            if staged:
+                self.git("add", "-u", "--", path)
+            self.call("snapshot", "--new", path, code=1)
+            placed = self.call("place", "--name", "old.py", "--purpose", "tool", "--snapshot")
+            self.assertNotIn("states", placed)
+        log = ".tmp/io/trace.log"
+        before = self.call("snapshot", "--new", log)
+        self.write(log)
+        self.call("check", "--path", log, "--baseline", "-", data=before)
+        self.git("add", "-f", "--", log)
+        self.call("check", "--path", log, "--baseline", "-", data=before, code=1)
+
     def test_place_with_snapshot(self):
         args = ("place", "--name", "test_io.py", "--purpose", "test")
         before = self.call(*args, "--snapshot")

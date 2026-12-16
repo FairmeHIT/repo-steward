@@ -38,7 +38,7 @@ If you only need it today, keep it in a task directory. If the team will run it 
 | --- | --- | --- |
 | 🧭 Lay out a new project | [`design`](#design) | A minimal tree and a reason for each directory |
 | 📂 Find a home for a new file | [`place`](#place) | A suggested path or existing candidates to review |
-| 🔎 Check just my changes | [`snapshot` → `check`](#check) | New policy violations separated from existing issues |
+| 🔎 Check just my changes | [`snapshot --new` → `check`](#check) | Catch conflicts before writing and review the actual changes afterward |
 | 🗂️ Review an unfamiliar repository | [`audit`](#audit) | Up to three priority groups, with evidence and coverage limits |
 | 🔀 Move a file safely | [`plan` → `plan --verify`](#plan) | A move preview, possible callers, conflicts, and rollback steps |
 
@@ -108,7 +108,15 @@ When choosing a single file, `place --root . --purpose test --name test_io.py --
 <a id="check"></a>
 ### 🔎 Check only your changes
 
-Capture the paths before editing. Repeat `--path` for every file you own, including ignored outputs and both ends of a move. A missing baseline makes the check advisory. The tool cannot infer who changed a file.
+**Know where the files belong?** Check them together before writing. Use `--new` for each file you intend to create and `--path` for files whose current state you want to record.
+
+```sh
+python3 -I -S -B scripts/repo_steward.py snapshot --root . --new tests/test_io.py --new .tmp/io/probe.py --path README.md --json
+```
+
+An occupied or protected target, a path collision, or a violation of `deny_root` or `only_in` stops the batch. Review `conflicts` and retry. Paths in `local_only` match `deny_tracked` and can stay local. A successful snapshot includes `states`. It does not reserve paths or install a hook.
+
+After editing, pass that JSON to `check` and repeat `--path` for each file you actually changed, including ignored outputs and both ends of a move. A snapshot with only `--path` records state without preflight. Without a baseline, checks are advisory.
 
 <details>
 <summary>Keep a snapshot in memory · Bash and PowerShell 7</summary>
@@ -199,7 +207,7 @@ Use forward slashes. A trailing slash denotes a fixed subtree. Other patterns ma
 | Exit | Meaning |
 | --- | --- |
 | `0` | Completed. Review suggestions, skipped paths, and plan conflicts. |
-| `1` | A snapshot or staged addition confirms a new explicit policy violation in `check`. |
+| `1` | `snapshot --new` found a conflict, or `check` confirmed a new explicit policy violation. |
 | `2` | Invalid arguments, policy, or input. |
 | `3` | Incomplete inspection. Review the reported errors. |
 

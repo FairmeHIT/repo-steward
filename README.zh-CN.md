@@ -38,7 +38,7 @@
 | --- | --- | --- |
 | 🧭 设计新项目 | [`design`](#design) | 最小目录树和每个目录的用途 |
 | 📂 给新文件选址 | [`place`](#place) | 建议路径或待核实的同名文件 |
-| 🔎 只检查本次改动 | [`snapshot` → `check`](#check) | 区分新增违规和已有问题 |
+| 🔎 只检查本次改动 | [`snapshot --new` → `check`](#check) | 写前发现路径冲突，收尾核对实际改动 |
 | 🗂️ 了解陌生仓库 | [`audit`](#audit) | 最优先的三类问题、判断依据和未覆盖范围 |
 | 🔀 搬迁文件 | [`plan` → `plan --verify`](#plan) | 迁移预览、潜在引用方、冲突和回退方法 |
 
@@ -108,7 +108,15 @@ python3 -I -S -B scripts/repo_steward.py audit --root . --no-git --ref README.md
 <a id="check"></a>
 ### 🔎 只检查本次改动
 
-编辑前先记录路径状态。每个文件传一次 `--path`，包括已忽略的产物和移动前后的路径。缺少基线时仅提示，工具无法推断并发改动的作者。
+**已经选好位置？** 写入前可以一次检查整批路径。每个拟新建文件用一次 `--new`，只需记录当前状态的文件用 `--path`。
+
+```sh
+python3 -I -S -B scripts/repo_steward.py snapshot --root . --new tests/test_io.py --new .tmp/io/probe.py --path README.md --json
+```
+
+目标被占用、受保护、路径相互冲突或违反 `deny_root`、`only_in` 时，整批预检失败。查看 `conflicts`，调整后重试。`local_only` 列出命中 `deny_tracked` 的新路径，允许留在本地。预检通过后返回 `states`。工具不会锁定路径或安装钩子。
+
+收尾时把这份 JSON 传给 `check`，每个实际改动的文件传一次 `--path`，包括已忽略的产物和移动前后的路径。快照只传 `--path` 时仅记录状态。没有基线时检查只给提示。
 
 <details>
 <summary>把写前快照留在内存中 · Bash 和 PowerShell 7</summary>
@@ -199,7 +207,7 @@ CLI 不会移动、删除、暂存或提交文件。由获得授权的人或 Age
 | 退出码 | 含义 |
 | --- | --- |
 | `0` | 命令完成。仍需查看建议、跳过项和计划冲突。 |
-| `1` | `check` 根据写前快照或暂存新增清单确认新增明确违规。 |
+| `1` | `snapshot --new` 发现写前冲突，或 `check` 确认新增明确违规。 |
 | `2` | 参数、规则或输入无效。 |
 | `3` | 检查不完整，查看具体错误。 |
 
